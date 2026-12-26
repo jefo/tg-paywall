@@ -5,103 +5,144 @@ import {
   CheckCircle2,
   ShieldCheck,
   Terminal,
-  Layers,
   CreditCard,
   Clock,
   Gift,
   Lock,
-  GitBranch,
   Boxes,
+  Sparkles,
+  Globe,
+  FileCheck,
+  Wrench,
+  Sliders,
 } from "lucide-astro";
 
-const invariants = [
+const clientFeatures = [
   {
-    id: "I1",
-    title: "Нет доступа без подтверждённой оплаты",
-    detail: "Fail-closed проверка подписей (timingSafeEqual), окно 5 мин от replay в Stripe, сверка суммы и валюты в домене (Money VO).",
-  },
-  {
-    id: "I2",
-    title: "Заплативший гарантированно получает доступ",
-    detail: "Заказ сохраняется до вызова платёжки; при сбое Telegram API повторный вебхук сам довосстанавливает инвайт (self-healing).",
-  },
-  {
-    id: "I3",
-    title: "Кик без вечного бана + непрерывное продление",
-    detail: "Истёкший подписчик удаляется через ban + unban(only_if_banned: true) и при повторной оплате продлевает тот же Membership.",
-  },
-  {
-    id: "I4",
-    title: "Защита от гонки параллельных вебхуков",
-    detail: "Сериализация по orderId не позволяет выдать дублирующие инвайты при одновременных ретраях провайдера.",
-  },
-  {
-    id: "I5",
-    title: "Контрактные тесты всех адаптеров",
-    detail: "Все 4 SQLite-адаптера (Plan, Order, Membership, Template), верификатор вебхуков и изоляция сбоев проверены в CI.",
-  },
-];
-
-const features = [
-  {
-    icon: Lock,
-    title: "Join Requests вместо обычных ссылок",
-    desc: "Бот создаёт ссылки с режимом заявок и одобряет только тех, у кого есть активный Membership. Переслать ссылку другу не получится.",
+    icon: Sliders,
+    title: "Свой бот и тексты без программиста",
+    desc: "Бот работает под именем и брендом клиента (@Client_Bot). Приветствия, сообщения об оплате, напоминания и отказы клиент редактирует сам прямо в /admin.",
   },
   {
     icon: Boxes,
-    title: "Бандлы: 1 тариф → N каналов и чатов",
-    desc: "Plan хранит массив resources[]. Один платёж открывает доступ сразу в закрытый канал, чат и архив — и так же синхронно отзывает его.",
+    title: "Один тариф — сразу канал и чат",
+    desc: "Подписка может открывать доступ одновременно в несколько ресурсов (например, закрытый канал + чат участников) и так же синхронно закрывать его.",
   },
   {
-    icon: CreditCard,
-    title: "5 платёжек + Telegram Stars (XTR)",
-    desc: "Telegram Stars (старт без ИП и вебхуков), Stripe, ЮKassa, Robokassa, Prodamus и Mock-провайдер для локальной разработки.",
+    icon: Lock,
+    title: "Защита от слива ссылок",
+    desc: "Бот выдаёт ссылки с режимом заявок и автоматически одобряет вход только тем, кто реально оплатил. Переслать ссылку другу не сработает.",
   },
   {
     icon: Clock,
-    title: "Напоминания (T-3d) и авто-отзыв",
-    desc: "Фоновый воркер предупреждает за 3 дня до конца, удаляет просроченных (изолируя сбои по каждому юзеру) и шлёт уведомление.",
+    title: "Напоминания и авто-исключение",
+    desc: "За 3 дня до окончания бот напоминает продлить доступ. После истечения срока аккуратно удаляет из канала — без вечного бана, чтобы клиент мог вернуться в 1 клик.",
   },
   {
     icon: Gift,
-    title: "Ручная VIP-выдача и продление",
-    desc: "Команда /admin → Grant Access выдаёт бесплатный доступ или продлевает текущий Membership без фейковых платежей.",
+    title: "Ручная выдача VIP и продление",
+    desc: "Клиент может выдать бесплатный доступ партнёру или продлить подписку после ручного перевода прямо из /admin за 10 секунд.",
   },
   {
-    icon: Terminal,
-    title: "White-label без правки кода",
-    desc: "Название бренда, валюта и return URL задаются в .env, а все 5 шаблонов сообщений клиент правит прямо в /admin → Templates.",
+    icon: FileCheck,
+    title: "Готовые диплинки для постов и рекламы",
+    desc: "Для каждого тарифа бот генерирует прямую ссылку (?start=planId) — подписчик сразу попадает на оплату нужного пакета.",
+  },
+];
+
+const paymentGroups = [
+  {
+    icon: Sparkles,
+    badge: "Старт без ИП",
+    title: "Telegram Stars (XTR)",
+    desc: "Нативная оплата прямо внутри Telegram. Не нужны юрлицо, онлайн-касса и даже внешний вебхук — идеально для быстрого запуска.",
+    providers: ["Telegram Stars"],
+  },
+  {
+    icon: CreditCard,
+    badge: "РФ и 54-ФЗ",
+    title: "Российские карты и СБП",
+    desc: "Оплата картами РФ и через СБП. Фискальные чеки по 54-ФЗ отправляет сам провайдер через подключённую онлайн-кассу клиента.",
+    providers: ["ЮKassa", "Robokassa", "Prodamus"],
+  },
+  {
+    icon: Globe,
+    badge: "Весь мир + кастом",
+    title: "Зарубежные карты и свой провайдер",
+    desc: "Приём оплат по всему миру через Stripe Checkout. Нужен CryptoBot, Tribute или своя платёжка клиента — подключается одним модулем.",
+    providers: ["Stripe", "Свой адаптер"],
+  },
+];
+
+const workflowSteps = [
+  {
+    step: "01",
+    title: "Собираете данные у клиента",
+    desc: "Токен бота из @BotFather, ID канала/чата, ключи платёжки и название бренда — по готовому чек-листу CLIENT_HANDOVER.md.",
+  },
+  {
+    step: "02",
+    title: "Заполняете .env под бренд",
+    desc: "Название проекта, валюта, провайдер и секреты вебхука. Никаких правок в коде для типового запуска.",
+  },
+  {
+    step: "03",
+    title: "Поднимаете на VPS клиента",
+    desc: "Одна команда docker compose up -d --build на самом простом сервере за $3–5/мес. База SQLite и healthcheck работают из коробки.",
+  },
+  {
+    step: "04",
+    title: "Передаёте управление в /admin",
+    desc: "Клиент сам создаёт тарифы, правит тексты и выдаёт VIP-доступы, а вы остаётесь на поддержке или доработках.",
+  },
+];
+
+const reliabilityPoints = [
+  {
+    title: "Нельзя подделать оплату",
+    desc: "Каждый входящий вебхук проходит криптографическую проверку подписи провайдера и сверку суммы/валюты с заказом.",
+  },
+  {
+    title: "Заплативший не потеряет доступ при сбое",
+    desc: "Если Telegram API временно недоступен, повторный вебхук безопасно довыдаст инвайт без дублирования.",
+  },
+  {
+    title: "Без вечных банов после истечения",
+    desc: "Истёкший подписчик удаляется из канала, но не попадает в чёрный список — при повторной оплате доступ открывается сразу.",
+  },
+  {
+    title: "Легко дописывать кастом под клиента",
+    desc: "Чистый модульный TypeScript без спагетти: можно добавить CRM, промокоды или новую платёжку, не ломая существующую логику.",
   },
 ];
 
 const faqs = [
   {
-    q: "Как решается вопрос с 54-ФЗ и чеками в РФ?",
-    a: "Бот не хранит данные карт и не является платёжным агентом — он создаёт заказ у выбранного провайдера. При подключении ЮKassa, Robokassa или Prodamus чеки по 54-ФЗ отправляет сам провайдер через вашу/клиентскую онлайн-кассу. Если клиент хочет запуститься без ИП и кассы — можно стартовать на нативных Telegram Stars (XTR).",
-  },
-  {
     q: "Можно ли использовать код коммерчески и продавать внедрение клиентам?",
-    a: "Да. Лицензия MIT — клонируете, настраиваете .env под бренд клиента, деплоите на его VPS через Docker Compose и берёте оплату за внедрение и поддержку. Никаких процентов с оборота и скрытых ограничений.",
+    a: "Да. Лицензия MIT разрешает бесплатно использовать код в коммерческих проектах: вы ставите бота клиенту на его сервер, брендируете и берёте оплату за запуск, поддержку и доработки. 0% комиссии платформе.",
   },
   {
-    q: "Почему по умолчанию SQLite, а не PostgreSQL?",
-    a: "Для 95% клиентских Telegram-каналов (сотни–тысячи подписчиков) SQLite в одном контейнере даёт нулевую сложность деплоя и бэкап одним файлом. Благодаря Hexagonal Architecture подключить Postgres позже — это замена адаптеров в paywall.composition.ts без правки домена.",
+    q: "Как решается вопрос с 54-ФЗ и чеками в РФ?",
+    a: "Бот не принимает деньги на себя — он создаёт заказ у платёжного провайдера клиента (ЮKassa, Robokassa, Prodamus). Чеки по 54-ФЗ формирует провайдер через онлайн-кассу клиента. Если клиент хочет стартовать без ИП и кассы — используйте нативные Telegram Stars.",
   },
   {
-    q: "Что случится, если подписка истекла — пользователя забанит навсегда?",
-    a: "Нет. RealTelegramAdapter вызывает banChatMember и сразу unbanChatMember с only_if_banned: true. Пользователь удаляется из канала, но может в любой момент оплатить снова и вернуться. Это покрыто отдельным контрактным тестом.",
+    q: "Какой сервер нужен клиенту и сколько стоит хостинг?",
+    a: "Достаточно самого простого VPS (1 vCPU, 512 MB–1 GB RAM, $3–5/мес) с Docker. По умолчанию используется SQLite в одном контейнере — не нужно поднимать и администрировать отдельный сервер БД.",
   },
   {
-    q: "Зачем здесь SotaJS?",
-    a: "В эпоху ИИ-разработки агенты по умолчанию пишут спагетти, смешивая Telegram SDK, SQL и бизнес-правила в одном файле. SotaJS задаёт жёсткие порты, агрегаты и границы слоёв — и разработчик, и ИИ-агент могут безопасно добавлять новые платёжки или фичи, не ломая инварианты.",
+    q: "Что если клиент попросит свою платёжку, CRM или промокоды?",
+    a: "Кодовая база разделена на независимые модули с чёткими интерфейсами. Новая платёжка добавляется одним файлом-адаптером без правок в боте и логике подписок. Инструкция лежит в CONTRIBUTING.md.",
+  },
+  {
+    q: "Как обновлять бота у уже запущенных клиентов?",
+    a: "Все настройки клиента живут в .env, а данные — в ./data/paywall.sqlite (смонтированном в Docker volume). Обновление сводится к git pull и docker compose up -d --build.",
   },
 ];
 ---
 
 <Layout>
   <main>
-    <!-- HERO -->
+    <!-- 1. HERO -->
     <section class="relative pt-16 pb-20 md:pt-24 md:pb-28 overflow-hidden">
       <div class="container">
         <div class="grid lg:grid-cols-12 gap-12 items-center">
@@ -109,7 +150,7 @@ const faqs = [
             <div class="inline-flex items-center gap-2 px-3.5 py-1.5 bg-blue-50 border border-blue-100 rounded-full mb-6 max-w-full">
               <span class="w-2 h-2 rounded-full bg-emerald-500 status-pulse shrink-0"></span>
               <span class="font-mono text-xs font-medium text-blue-800 truncate">
-                MIT Open Source · Bun + TypeScript + grammY
+                MIT Open Source · Для фрилансеров и интеграторов
               </span>
             </div>
 
@@ -119,9 +160,8 @@ const faqs = [
             </h1>
 
             <p class="text-lg md:text-xl text-[var(--text-medium)] mb-8 max-w-2xl leading-relaxed">
-              Сделан для фрилансеров и агентств, которые внедряют монетизацию клиентам.
-              Клонируете репозиторий, заполняете <code class="font-mono text-sm bg-slate-100 px-1.5 py-0.5 rounded">.env</code>,
-              поднимаете через Docker — клиент получает собственного брендированного бота с <strong>0% комиссии платформе</strong>.
+              Поднимаете клиенту брендированного бота за 15 минут вместо 30 часов разработки с нуля.
+              <strong>0% комиссии платформе</strong> — код, бот и база подписчиков полностью принадлежат клиенту.
             </p>
 
             <div class="flex flex-col sm:flex-row gap-3 mb-10">
@@ -134,111 +174,127 @@ const faqs = [
                 Открыть на GitHub
                 <ArrowRight class="w-5 h-5" />
               </a>
-              <a href="#quickstart" class="btn btn-secondary btn-large">
+              <a href="#workflow" class="btn btn-secondary btn-large">
                 <Terminal class="w-5 h-5" />
-                Запустить за 2 минуты
+                Как внедрить клиенту
               </a>
             </div>
 
-            <!-- Real, verifiable engineering metrics (no fake millions) -->
+            <!-- 4 product metrics (no internal test/invariant jargon) -->
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-6 border-t border-[var(--color-border-subtle)]">
               <div>
                 <div class="font-display font-bold text-2xl text-[var(--text-high)]">0%</div>
-                <div class="text-xs font-mono text-[var(--text-low)]">комиссия платформе</div>
+                <div class="text-xs font-mono text-[var(--text-low)]">комиссия с оборота</div>
               </div>
               <div>
-                <div class="font-display font-bold text-2xl text-[var(--text-high)]">5 / 5</div>
-                <div class="text-xs font-mono text-[var(--text-low)]">инвариантов I1–I5 в CI</div>
+                <div class="font-display font-bold text-2xl text-[var(--text-high)]">15 мин</div>
+                <div class="text-xs font-mono text-[var(--text-low)]">запуск в Docker</div>
               </div>
               <div>
-                <div class="font-display font-bold text-2xl text-[var(--text-high)]">26 / 26</div>
-                <div class="text-xs font-mono text-[var(--text-low)]">тестов (~90 ms)</div>
+                <div class="font-display font-bold text-2xl text-[var(--text-high)]">5+</div>
+                <div class="text-xs font-mono text-[var(--text-low)]">платёжек (РФ + мир)</div>
               </div>
               <div>
                 <div class="font-display font-bold text-2xl text-[var(--text-high)]">MIT</div>
-                <div class="text-xs font-mono text-[var(--text-low)]">бесплатно клиентам</div>
+                <div class="text-xs font-mono text-[var(--text-low)]">продажа клиентам</div>
               </div>
             </div>
           </div>
 
-          <!-- Right column: honest terminal preview -->
           <div class="lg:col-span-5 min-w-0">
-            <div class="rounded-2xl bg-[#0F172A] text-slate-100 p-6 shadow-2xl border border-slate-800 font-mono text-xs sm:text-sm leading-relaxed overflow-x-auto">
+            <div class="rounded-2xl bg-[#0F172A] text-slate-100 p-6 shadow-2xl border border-slate-800 font-mono text-xs sm:text-sm leading-relaxed overflow-x-auto max-w-full">
               <div class="flex items-center justify-between pb-4 mb-4 border-b border-slate-800">
                 <div class="flex gap-1.5">
                   <span class="w-3 h-3 rounded-full bg-rose-500/80"></span>
                   <span class="w-3 h-3 rounded-full bg-amber-400/80"></span>
                   <span class="w-3 h-3 rounded-full bg-emerald-400/80"></span>
                 </div>
-                <span class="text-slate-400 text-xs">tg-paywall · v0.1.0</span>
+                <span class="text-slate-400 text-xs">client-bot · deploy</span>
               </div>
-              <pre class="m-0 whitespace-pre-wrap break-words text-slate-200"><code><span class="text-slate-500"># 1. Клон и симуляция (без токена)</span>
+              <pre class="m-0 whitespace-pre-wrap break-words text-slate-200"><code><span class="text-slate-500"># 1. Клонируете под проект клиента</span>
 <span class="text-emerald-400">$</span> git clone https://github.com/jefo/tg-paywall.git
-<span class="text-emerald-400">$</span> cd tg-paywall &amp;&amp; bun install
-<span class="text-emerald-400">$</span> bun test
-<span class="text-sky-400">  26 pass, 0 fail (120 expect) [90ms]</span>
+<span class="text-emerald-400">$</span> cd tg-paywall &amp;&amp; cp .env.example .env
 
-<span class="text-slate-500"># 2. Деплой клиенту через Docker</span>
-<span class="text-emerald-400">$</span> cp .env.example .env
+<span class="text-slate-500"># 2. Пробуете локальную симуляцию (без токена)</span>
+<span class="text-emerald-400">$</span> bun install &amp;&amp; bun run start
+
+<span class="text-slate-500"># 3. Поднимаете клиенту на VPS</span>
 <span class="text-emerald-400">$</span> docker compose up -d --build
-<span class="text-sky-400">  ✓ Bot running · Webhook :4000 · Worker 1h</span></code></pre>
+<span class="text-sky-400">  ✓ @ClientBrand_Bot online · Webhook :4000</span></code></pre>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- FREELANCER VALUE PROP -->
-    <section class="py-16 bg-[var(--color-surface-soft)] border-y border-[var(--color-border-subtle)]">
+    <!-- 2. COMPARISON: WHY FOR INTEGRATORS -->
+    <section id="comparison" class="py-20 bg-[var(--color-surface-soft)] border-y border-[var(--color-border-subtle)]">
       <div class="container">
-        <div class="max-w-3xl mb-10">
-          <div class="secondary-label mb-3">Зачем фрилансеру и студии</div>
-          <h2 class="mb-4">Один чистый код вместо 30 часов рутины на каждого клиента</h2>
+        <div class="max-w-3xl mb-12">
+          <div class="secondary-label mb-3">Выгода для интегратора</div>
+          <h2 class="mb-4">Своя сборка с нуля vs Сервисы с комиссией vs TG Paywall</h2>
           <p class="text-[var(--text-medium)]">
-            Клиент просит бота для закрытого канала. Вместо написания вебхуков, проверки подписей и крона с нуля — вы разворачиваете проверенное ядро под брендом клиента.
+            Когда клиент просит монетизацию канала, у вас три пути. TG Paywall даёт скорость готового сервиса и маржинальность заказной разработки.
           </p>
         </div>
 
         <div class="grid md:grid-cols-3 gap-6">
-          <div class="card p-6">
-            <div class="font-mono text-xs text-blue-600 font-bold mb-2">01 · БЫСТРЫЙ ЗАПУСК</div>
-            <h3 class="text-lg font-bold mb-2">Запуск за 15 минут</h3>
-            <p class="text-sm text-[var(--text-medium)]">
-              SQLite по умолчанию, готовый <code class="font-mono">docker-compose.yml</code>, healthcheck и чек-лист передачи клиенту <code class="font-mono">CLIENT_HANDOVER.md</code>.
-            </p>
+          <div class="card p-7 min-w-0">
+            <div class="font-mono text-xs text-slate-500 font-bold mb-2 uppercase">Писать с нуля</div>
+            <h3 class="text-xl font-bold mb-4">20–40 часов работы</h3>
+            <ul class="space-y-3 text-sm text-[var(--text-medium)]">
+              <li>• Каждый раз заново писать вебхуки, подписи и крон</li>
+              <li>• Ловить крайние случаи с банами и повторными оплатами в проде</li>
+              <li>• Сложно продать недорого — клиент уходит к конкурентам</li>
+            </ul>
           </div>
-          <div class="card p-6">
-            <div class="font-mono text-xs text-emerald-600 font-bold mb-2">02 · ЧЕСТНАЯ ЭКОНОМИКА</div>
-            <h3 class="text-lg font-bold mb-2">Вы зарабатываете на внедрении</h3>
-            <p class="text-sm text-[var(--text-medium)]">
-              Клиент не платит 5–10% сервисам-посредникам. Вы продаёте установку и ежемесячную поддержку на собственном сервере клиента.
-            </p>
+
+          <div class="card p-7 min-w-0">
+            <div class="font-mono text-xs text-slate-500 font-bold mb-2 uppercase">Tribute / Paywall.pw</div>
+            <h3 class="text-xl font-bold mb-4">5–10% с оборота клиента</h3>
+            <ul class="space-y-3 text-sm text-[var(--text-medium)]">
+              <li>• Крупный клиент теряет тысячи рублей/долларов ежемесячно</li>
+              <li>• Нет кастомизации под CRM и процессы заказчика</li>
+              <li>• Вам как разработчику не на чем зарабатывать</li>
+            </ul>
           </div>
-          <div class="card p-6">
-            <div class="font-mono text-xs text-indigo-600 font-bold mb-2">03 · ПОЛНЫЙ КОНТРОЛЬ</div>
-            <h3 class="text-lg font-bold mb-2">Никакого вендор-лока</h3>
-            <p class="text-sm text-[var(--text-medium)]">
-              Код, база и бот принадлежат клиенту. Нужна своя платёжка или CRM-интеграция? Реализуете один порт-адаптер.
-            </p>
+
+          <div class="card p-7 min-w-0 border-2 border-[var(--color-brand-primary)] shadow-lg">
+            <div class="font-mono text-xs text-[var(--color-brand-primary)] font-bold mb-2 uppercase">TG Paywall (MIT)</div>
+            <h3 class="text-xl font-bold mb-4">15 минут + 0% комиссии</h3>
+            <ul class="space-y-3 text-sm text-[var(--text-high)] font-medium">
+              <li class="flex items-start gap-2">
+                <CheckCircle2 class="w-4 h-4 text-emerald-500 shrink-0 mt-1" />
+                <span>Запускаете под брендом клиента за один вечер</span>
+              </li>
+              <li class="flex items-start gap-2">
+                <CheckCircle2 class="w-4 h-4 text-emerald-500 shrink-0 mt-1" />
+                <span>Клиент сохраняет 100% выручки и владеет базой</span>
+              </li>
+              <li class="flex items-start gap-2">
+                <CheckCircle2 class="w-4 h-4 text-emerald-500 shrink-0 mt-1" />
+                <span>Вы продаёте внедрение, поддержку и кастомные доработки</span>
+              </li>
+            </ul>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- FEATURES -->
-    <section id="features" class="py-20 md:py-24">
+    <!-- 3. WHAT YOUR CLIENT GETS -->
+    <section id="client-value" class="py-20 md:py-24">
       <div class="container">
         <div class="max-w-3xl mb-14">
-          <div class="secondary-label mb-3">Что реально работает в v0.1.0</div>
-          <h2 class="mb-4">Полный цикл подписки без «потом допишем»</h2>
+          <div class="secondary-label mb-3">Что получает ваш клиент</div>
+          <h2 class="mb-4">Полный цикл подписки без ручной рутины</h2>
           <p class="text-[var(--text-medium)]">
-            Только то, что уже есть в репозитории и покрыто тестами. Роадмап и открытые задачи честно лежат в GitHub Issues.
+            Всё, что автор канала ожидает от платного клуба — и удобная админка в Telegram, чтобы клиент не дёргал вас по каждой мелочи.
           </p>
         </div>
 
         <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {features.map((f) => (
-            <div class="card p-7">
+          {clientFeatures.map((f) => (
+            <div class="card p-7 min-w-0">
               <div class="w-11 h-11 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-center mb-5">
                 <f.icon class="w-5 h-5 text-[var(--color-brand-primary)]" />
               </div>
@@ -250,148 +306,110 @@ const faqs = [
       </div>
     </section>
 
-    <!-- INVARIANTS -->
-    <section id="invariants" class="py-20 bg-[#0F172A] text-white">
+    <!-- 4. PAYMENTS & GEOGRAPHY -->
+    <section id="payments" class="py-20 bg-[var(--color-surface-soft)] border-y border-[var(--color-border-subtle)]">
       <div class="container">
         <div class="max-w-3xl mb-12">
-          <div class="font-mono text-xs uppercase tracking-widest text-blue-400 mb-3">Release Gate · INVARIANTS.md</div>
-          <h2 class="text-white mb-4">Не «вроде работает», а 5 доказанных бизнес-инвариантов</h2>
-          <p class="text-slate-300">
-            В платёжном боте недостаточно проверять happy path. Каждый из пяти критических инвариантов закреплён автоматическим тестом в CI.
+          <div class="secondary-label mb-3">Платёжки и география</div>
+          <h2 class="mb-4">РФ с 54-ФЗ, зарубежные карты и старт без ИП</h2>
+          <p class="text-[var(--text-medium)]">
+            Выбираете провайдера под конкретного клиента в одной переменной <code class="font-mono text-sm">PAYMENT_PROVIDER</code>.
           </p>
         </div>
 
-        <div class="grid md:grid-cols-2 gap-5">
-          {invariants.map((inv) => (
-            <div class="rounded-xl bg-slate-900/90 border border-slate-800 p-6">
-              <div class="flex items-center gap-3 mb-2.5">
-                <span class="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 font-mono text-xs font-bold text-emerald-400">
-                  {inv.id} · PROVEN
+        <div class="grid md:grid-cols-3 gap-6">
+          {paymentGroups.map((group) => (
+            <div class="card p-7 min-w-0 flex flex-col">
+              <div class="flex items-center justify-between mb-5">
+                <div class="w-11 h-11 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-center">
+                  <group.icon class="w-5 h-5 text-[var(--color-brand-primary)]" />
+                </div>
+                <span class="px-2.5 py-1 rounded-full bg-slate-100 font-mono text-xs text-slate-700 font-medium">
+                  {group.badge}
                 </span>
-                <h3 class="text-base font-bold text-white">{inv.title}</h3>
               </div>
-              <p class="text-sm text-slate-300">{inv.detail}</p>
+              <h3 class="text-lg font-bold mb-2.5">{group.title}</h3>
+              <p class="text-sm text-[var(--text-medium)] mb-5 flex-1">{group.desc}</p>
+              <div class="flex flex-wrap gap-2 pt-4 border-t border-[var(--color-border-subtle)]">
+                {group.providers.map((p) => (
+                  <span class="px-2.5 py-1 rounded-md bg-blue-50 text-blue-800 font-mono text-xs font-medium">
+                    {p}
+                  </span>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. INTEGRATOR WORKFLOW -->
+    <section id="workflow" class="py-20 md:py-24">
+      <div class="container">
+        <div class="max-w-3xl mb-12">
+          <div class="secondary-label mb-3">Процесс внедрения</div>
+          <h2 class="mb-4">От заявки клиента до работающего бота за 4 шага</h2>
+          <p class="text-[var(--text-medium)]">
+            В репозитории уже лежит готовый чек-лист передачи проекта клиенту (<code class="font-mono text-sm">docs/CLIENT_HANDOVER.md</code>).
+          </p>
+        </div>
+
+        <div class="grid md:grid-cols-2 lg:grid-cols-4 gap-6">
+          {workflowSteps.map((s) => (
+            <div class="card p-6 min-w-0">
+              <div class="font-mono text-xs font-bold text-[var(--color-brand-primary)] mb-3">ШАГ {s.step}</div>
+              <h3 class="text-base font-bold mb-2.5">{s.title}</h3>
+              <p class="text-sm text-[var(--text-medium)]">{s.desc}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. PRODUCTION RELIABILITY (outcome-focused, no internal jargon) -->
+    <section id="reliability" class="py-20 bg-[#0F172A] text-white">
+      <div class="container">
+        <div class="max-w-3xl mb-12">
+          <div class="font-mono text-xs uppercase tracking-widest text-blue-400 mb-3">Надёжность в продакшене</div>
+          <h2 class="text-white mb-4">Решение, которое не стыдно сдать клиенту</h2>
+          <p class="text-slate-300">
+            Основные проблемы подписных ботов — поддельные вебхуки, пропавшие инвайты и вечные баны — закрыты на уровне архитектуры и проверяются автоматически.
+          </p>
+        </div>
+
+        <div class="grid md:grid-cols-2 gap-5 mb-10">
+          {reliabilityPoints.map((pt) => (
+            <div class="rounded-xl bg-slate-900/90 border border-slate-800 p-6 min-w-0">
+              <div class="flex items-center gap-2.5 mb-2">
+                <ShieldCheck class="w-5 h-5 text-emerald-400 shrink-0" />
+                <h3 class="text-base font-bold text-white">{pt.title}</h3>
+              </div>
+              <p class="text-sm text-slate-300">{pt.desc}</p>
             </div>
           ))}
         </div>
 
-        <div class="mt-8">
+        <div class="flex flex-wrap items-center justify-between gap-4 pt-6 border-t border-slate-800 text-xs font-mono text-slate-400">
+          <span>Под капотом: Bun · TypeScript (strict) · grammY · SQLite · Docker · <a href="https://github.com/jefo/sotajs" target="_blank" rel="noopener noreferrer" class="text-blue-400 hover:text-white">SotaJS</a></span>
           <a
-            href="https://github.com/jefo/tg-paywall/blob/main/INVARIANTS.md"
+            href="https://github.com/jefo/tg-paywall/blob/main/CONTRIBUTING.md"
             target="_blank"
             rel="noopener noreferrer"
-            class="inline-flex items-center gap-2 font-mono text-sm text-blue-400 hover:text-white transition-colors"
+            class="inline-flex items-center gap-1.5 text-blue-400 hover:text-white"
           >
-            <ShieldCheck class="w-4 h-4" />
-            Посмотреть полную матрицу в INVARIANTS.md →
+            <Wrench class="w-3.5 h-3.5" />
+            Как добавить свою платёжку →
           </a>
         </div>
       </div>
     </section>
 
-    <!-- ARCHITECTURE & SOTAJS -->
-    <section id="architecture" class="py-20 md:py-24">
-      <div class="container">
-        <div class="grid lg:grid-cols-12 gap-12 items-start">
-          <div class="lg:col-span-6 min-w-0">
-            <div class="secondary-label mb-3">Архитектура · Hexagonal + DDD</div>
-            <h2 class="mb-5">Домен отдельно от Telegram и платёжек — не превращается в AI-спагетти</h2>
-            <p class="text-[var(--text-medium)] mb-5">
-              В эру ИИ-агентов типовой бот быстро превращается в кашу, где в одном хендлере смешаны grammY, SQL-запросы, вебхуки и расчёты дат.
-              <strong>TG Paywall</strong> построен на <a href="https://github.com/jefo/sotajs" target="_blank" rel="noopener noreferrer" class="font-semibold underline">SotaJS</a> —
-              лёгком TypeScript-фреймворке с явными границами портов и агрегатов.
-            </p>
-            <ul class="space-y-3 mb-6">
-              <li class="flex items-start gap-3 text-sm text-[var(--text-medium)]">
-                <CheckCircle2 class="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
-                <span><strong>4 чистых доменных объекта:</strong> <code class="font-mono">Money</code> (VO), <code class="font-mono">Plan</code> (бандлы), <code class="font-mono">PaymentOrder</code> (биллинг), <code class="font-mono">Membership</code> (FSM доступа).</span>
-              </li>
-              <li class="flex items-start gap-3 text-sm text-[var(--text-medium)]">
-                <CheckCircle2 class="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
-                <span><strong>Headless E2E без Telegram UI:</strong> весь жизненный цикл прогоняется за 90 ms поверх реального SQLite и верификатора подписей.</span>
-              </li>
-              <li class="flex items-start gap-3 text-sm text-[var(--text-medium)]">
-                <CheckCircle2 class="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
-                <span><strong>Новая платёжка = 1 адаптер:</strong> реализуете <code class="font-mono">PaymentFeature</code> и верификатор вебхука — домен и бот не трогаете.</span>
-              </li>
-            </ul>
-            <a
-              href="https://github.com/jefo/sotajs"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="inline-flex items-center gap-2 text-sm font-semibold text-[var(--color-brand-primary)] hover:underline"
-            >
-              <Layers class="w-4 h-4" />
-              Изучить SotaJS на GitHub →
-            </a>
-          </div>
-
-          <div class="lg:col-span-6 min-w-0">
-            <div class="rounded-2xl bg-slate-50 border border-[var(--color-border-subtle)] p-6 font-mono text-xs sm:text-sm overflow-x-auto max-w-full">
-              <pre class="m-0 text-slate-700 leading-relaxed"><code>domain/
-  money.value-object.ts        # XTR (0 dec) vs fiat (2 dec)
-  plan.aggregate.ts            # resources[] multi-chat bundles
-  payment-order.aggregate.ts   # pending → paid | failed | refunded
-  membership.aggregate.ts      # active | expired | revoked FSM
-
-application/
-  commands/                    # createOrder, confirmPayment, grantManual...
-  queries/                     # checkAccess, findExpiringMemberships...
-  features/                    # Ports (Billing, Membership, Payment, Telegram)
-
-infrastructure/
-  adapters/                    # SQLite (4), Telegram API, grammY, 6 payments
-  webhook-verifier.ts          # Fail-closed HMAC / MD5 / API verifier</code></pre>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- QUICKSTART -->
-    <section id="quickstart" class="py-20 bg-[var(--color-surface-soft)] border-y border-[var(--color-border-subtle)]">
-      <div class="container max-w-4xl">
-        <div class="text-center mb-12">
-          <div class="secondary-label mb-3">Quick Start</div>
-          <h2 class="mb-4">Попробуйте локально за 2 минуты</h2>
-          <p class="text-[var(--text-medium)]">
-            Если <code class="font-mono text-sm">BOT_TOKEN</code> не задан, бот запускает полную консольную симуляцию — можно посмотреть весь поток до создания токена.
-          </p>
-        </div>
-
-        <div class="grid md:grid-cols-3 gap-6 mb-8">
-          <div class="card p-6 min-w-0">
-            <div class="font-mono text-xs text-blue-600 font-bold mb-2">ШАГ 1</div>
-            <h3 class="text-base font-bold mb-2">Клонируйте и проверьте</h3>
-            <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg text-xs font-mono overflow-x-auto max-w-full m-0"><code>git clone https://github.com/jefo/tg-paywall.git
-cd tg-paywall
-bun install &amp;&amp; bun test</code></pre>
-          </div>
-
-          <div class="card p-6 min-w-0">
-            <div class="font-mono text-xs text-blue-600 font-bold mb-2">ШАГ 2</div>
-            <h3 class="text-base font-bold mb-2">Заполните .env</h3>
-            <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg text-xs font-mono overflow-x-auto max-w-full m-0"><code>cp .env.example .env
-# BOT_TOKEN, ADMIN_ID,
-# APP_NAME, PAYMENT_PROVIDER</code></pre>
-          </div>
-
-          <div class="card p-6 min-w-0">
-            <div class="font-mono text-xs text-blue-600 font-bold mb-2">ШАГ 3</div>
-            <h3 class="text-base font-bold mb-2">Запустите в Docker</h3>
-            <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg text-xs font-mono overflow-x-auto max-w-full m-0"><code>docker compose up -d --build
-curl localhost:4000/health</code></pre>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- FAQ -->
+    <!-- 7. FAQ + FINAL CTA -->
     <section id="faq" class="py-20 md:py-24">
       <div class="container max-w-3xl">
         <div class="text-center mb-12">
           <div class="secondary-label mb-3">FAQ</div>
-          <h2 class="mb-4">Частые вопросы разработчиков</h2>
+          <h2 class="mb-4">Частые вопросы интеграторов</h2>
         </div>
 
         <div class="space-y-4">
@@ -412,12 +430,11 @@ curl localhost:4000/health</code></pre>
       </div>
     </section>
 
-    <!-- FINAL CTA -->
     <section class="py-20 bg-[var(--color-surface-dark)] text-white">
       <div class="container max-w-3xl text-center">
-        <h2 class="text-white mb-5">Заберите код или помогите с роадмапом</h2>
+        <h2 class="text-white mb-5">Попробуйте локально за 2 минуты</h2>
         <p class="text-lg text-slate-300 mb-9 max-w-2xl mx-auto">
-          Проект открыт под MIT. В Issues уже ждут понятные задачи: CryptoBot/Tribute адаптер, i18n, промокоды и CSV-экспорт.
+          Клонируйте репозиторий и запустите консольную симуляцию — даже без токена бота. Готово к первому клиентскому проекту.
         </p>
         <div class="flex flex-col sm:flex-row gap-4 justify-center">
           <a
@@ -426,17 +443,16 @@ curl localhost:4000/health</code></pre>
             rel="noopener noreferrer"
             class="btn btn-large bg-white text-slate-900 hover:bg-slate-100 hover:text-slate-900"
           >
-            Перейти в репозиторий
+            Открыть на GitHub
             <ArrowRight class="w-5 h-5" />
           </a>
           <a
-            href="https://github.com/jefo/tg-paywall/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22"
+            href="https://github.com/jefo/tg-paywall/blob/main/docs/CLIENT_HANDOVER.md"
             target="_blank"
             rel="noopener noreferrer"
             class="btn btn-large bg-transparent border border-white/30 text-white hover:bg-white/10 hover:text-white"
           >
-            <GitBranch class="w-5 h-5" />
-            Good First Issues
+            Чек-лист передачи клиенту
           </a>
         </div>
       </div>
