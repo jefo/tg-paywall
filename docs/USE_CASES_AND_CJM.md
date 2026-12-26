@@ -13,8 +13,8 @@ A practical map of the three Customer Journeys in a Telegram paywall bot and an 
 | **3. Payment** | Pays in-app (Telegram Stars) or via card/provider redirect | ✅ Stars (`XTR`), Stripe, YooKassa, Robokassa, Prodamus |
 | **4. Onboarding** | Gets one-time join-request link and instant auto-approval | ✅ `createChatInviteLink(creates_join_request: true)` + auto-approve |
 | **5. Active use** | Checks remaining days / status via bot | ✅ `My Subscription` |
-| **6. Pre-expiration** | Gets reminder before access ends (e.g. T-3d, T-1d) | 📋 Roadmap (good first issue) |
-| **7. Expiration** | Loses access without permanent ban; notified how to renew | ⚠️ Kick without ban ✅; expiry DM notification 📋 |
+| **6. Pre-expiration** | Gets reminder before access ends (e.g. T-3d, T-1d) | ✅ `findExpiringSubscriptionsQuery` + worker DMs (`expiring_soon`) |
+| **7. Expiration** | Loses access without permanent ban; notified how to renew | ✅ Kick without ban + `subscription_expired` DM |
 | **8. Renewal / Re-entry** | Pays again and returns seamlessly | ✅ Proven in `e2e.integration.test.ts` |
 
 ---
@@ -27,7 +27,7 @@ A practical map of the three Customer Journeys in a Telegram paywall bot and an 
 | **2. Branding** | Edits welcome / payment / decline messages without developer | ✅ `/admin → Templates` |
 | **3. Distribution** | Copies deep links for each plan | ✅ `/admin → Plans` |
 | **4. Operations** | Views active subscribers, manually revokes access | ✅ `/admin → Subscribers` |
-| **5. Exceptions** | Grants free/VIP/manual access or extends a subscription | 📋 Roadmap (good first issue) |
+| **5. Exceptions** | Grants free/VIP/manual access or extends a subscription | ✅ `grantManualAccessCommand` + `/admin → Grant Access` |
 | **6. Growth** | Runs promo codes, trials, referrals, broadcasts | 📋 Roadmap |
 | **7. Reporting** | Exports subscribers/revenue CSV, views churn & MRR | 📋 Roadmap |
 
@@ -55,13 +55,13 @@ A practical map of the three Customer Journeys in a Telegram paywall bot and an 
 | Signed webhook verification (fail-closed) | All | ✅ | Core |
 | Self-healing payment confirmation + idempotency | Mature SaaS | ✅ | Core |
 | Telegram Stars (zero-KYC setup) | Tribute | ✅ | Core |
-| Pre-expiration reminders (T-3d / T-1d) + expired DM | All | 📋 | **P1** (biggest retention lever) |
-| Manual grant / extend subscription (`/admin`) | Paywall / BotHelp | 📋 | **P1** (common support ask) |
+| Pre-expiration reminders (T-3d / T-1d) + expired DM | All | ✅ | **P1** (done) |
+| Manual grant / extend subscription (`/admin`) | Paywall / BotHelp | ✅ | **P1** (done) |
 | Multi-channel bundles (1 plan → N chats) | Tribute / LaunchPass | 📋 | **P2** |
 | Promo codes & discounts | Memberful / Salebot | 📋 | **P2** |
 | Trial periods (field exists in `Plan` schema) | All | 📋 | **P2** |
 | Recurring auto-billing | Tribute / Stripe Billing | 📋 | **P2** |
 | Broadcasts to active / expired segments | BotHelp / Salebot | 📋 | **P3** |
 | Revenue/churn CSV export | Paywall / Memberful | 📋 | **P3** |
-| PostgreSQL contract tests in CI | — | 📋 | **P1** (for `I5`) |
+| PostgreSQL contract tests in CI | — | ⏸ | Deferred until requested |
 | i18n (`en` / `ru`) | — | 📋 | **P2** |

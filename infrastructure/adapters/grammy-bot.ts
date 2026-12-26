@@ -4,6 +4,7 @@ import {
 	subscribeUserCommand,
 	confirmPaymentCommand,
 	revokeAccessCommand,
+	grantManualAccessCommand,
 	listPlansQuery,
 	findSubscriptionByUserIdQuery,
 	listActiveSubscriptionsQuery,
@@ -22,7 +23,8 @@ interface SessionData {
 		| "awaiting_plan_price"
 		| "awaiting_plan_duration"
 		| "awaiting_plan_channel"
-		| "awaiting_template_content";
+		| "awaiting_template_content"
+		| "awaiting_grant_user_id";
 	newPlan: Partial<{
 		name: string;
 		price: number;
@@ -30,6 +32,7 @@ interface SessionData {
 		channelId: string;
 	}>;
 	editingTemplateKey?: string;
+	grantTargetUserId?: string;
 }
 
 type MyContext = Context & SessionFlavor<SessionData>;
@@ -247,9 +250,11 @@ export function createGrammyBot(token: string, adminId: number) {
 	const showAdminMenu = async (ctx: MyContext) => {
 		const keyboard = new InlineKeyboard()
 			.text("➕ Create Plan", "admin_create_plan")
-			.text("👥 Subscribers", "admin_list_subscribers")
+			.text("🎁 Grant Access", "admin_grant_access")
 			.row()
+			.text("👥 Subscribers", "admin_list_subscribers")
 			.text("📋 Plans", "admin_list_plans")
+			.row()
 			.text("📝 Templates", "admin_tpl_menu");
 
 		await ctx.reply(`⚙ <b>${appName} — Admin</b>`, {
@@ -277,6 +282,58 @@ export function createGrammyBot(token: string, adminId: number) {
 		await ctx.answerCallbackQuery();
 	});
 
+	bot.callbackQuery("admin_grant_access", async (ctx) => {
+		if (ctx.from?.id !== adminId) return;
+		ctx.session.grantTargetUserId = undefined;
+		ctx.session.step = "awaiting_grant_user_id";
+		await ctx.reply("Enter the subscriber's numeric Telegram User ID:");
+		await ctx.answerCallbackQuery();
+	});
+
+	bot.on("callback_query:data", async (ctx, next) => {
+		const data = ctx.callbackQuery.data;
+		if (!data.startsWith("admin_grant_plan_")) return next();
+		if (ctx.from?.id !== adminId) return;
+
+		const planId = data.replace("admin_grant_plan_", "");
+		const targetUserId = ctx.session.grantTargetUserId;
+		if (!targetUserId) {
+			await ctx.reply("Session expired. Start again from /admin.");
+			return ctx.answerCallbackQuery();
+		}
+
+		try {
+			const res = await grantManualAccessCommand({
+				userId: targetUserId,
+				planId,
+			});
+			ctx.session.step = "idle";
+			ctx.session.grantTargetUserId = undefined;
+			const actionLabel = res.extended ? "extended" : "granted";
+			await ctx.reply(
+				`✅ Access ${actionLabel} for user <code>${targetUserId}</code> until ${res.expiresAt.toLocaleDateString()}.`,
+				{ parse_mode: "HTML" },
+			);
+			if (res.inviteLink) {
+				await bot.api.sendMessage(
+					targetUserId,
+					`🎁 You have been granted access until ${res.expiresAt.toLocaleDateString()}.`,
+					{
+						reply_markup: new InlineKeyboard().url(
+							"➡ Request Channel Access",
+							res.inviteLink,
+						),
+					},
+				);
+			}
+			await ctx.answerCallbackQuery();
+		} catch (e: unknown) {
+			const message = e instanceof Error ? e.message : String(e);
+			await ctx.reply(`❌ Error granting access: ${message}`);
+			await ctx.answerCallbackQuery();
+		}
+	});
+
 	bot.callbackQuery("admin_tpl_menu", async (ctx) => {
 		if (ctx.from?.id !== adminId) return;
 		const keyboard = new InlineKeyboard()
@@ -285,6 +342,10 @@ export function createGrammyBot(token: string, adminId: number) {
 			.text("✅ Join Approved", "edit_tpl_join_success")
 			.row()
 			.text("❌ Join Declined", "edit_tpl_join_declined")
+			.row()
+			.text("⏰ Expiring Soon", "edit_tpl_expiring_soon")
+			.row()
+			.text("⌛ Subscription Expired", "edit_tpl_subscription_expired")
 			.row()
 			.text("⬅ Back", "admin");
 
@@ -304,7 +365,14 @@ export function createGrammyBot(token: string, adminId: number) {
 		ctx.session.editingTemplateKey = key;
 		ctx.session.step = "awaiting_template_content";
 
-		const currentText = await getFormattedMessageQuery(key as "payment_confirmed" | "join_success" | "join_declined");
+		const currentText = await getFormattedMessageQuery(
+			key as
+				| "payment_confirmed"
+				| "join_success"
+				| "join_declined"
+				| "expiring_soon"
+				| "subscription_expired",
+		);
 		const keyboard = new InlineKeyboard()
 			.text("🔄 Reset to Default", `reset_tpl_${key}`)
 			.text("❌ Cancel", "admin_tpl_menu");
@@ -392,6 +460,28 @@ export function createGrammyBot(token: string, adminId: number) {
 
 	bot.on("message:text", async (ctx, next) => {
 		if (ctx.from?.id !== adminId || ctx.session.step === "idle") return next();
+
+		if (ctx.session.step === "awaiting_grant_user_id") {
+			const targetUserId = ctx.message.text.trim();
+			if (!/^\d+$/.test(targetUserId)) {
+				return ctx.reply("Please enter a valid numeric Telegram User ID.");
+			}
+			const plans = await listPlansQuery();
+			if (plans.length === 0) {
+				ctx.session.step = "idle";
+				return ctx.reply("Create a plan first before granting access.");
+			}
+			ctx.session.grantTargetUserId = targetUserId;
+			const keyboard = new InlineKeyboard();
+			for (const p of plans) {
+				keyboard.text(`${p.name} (${p.durationDays}d)`, `admin_grant_plan_${p.id}`).row();
+			}
+			await ctx.reply(
+				`Select a plan to grant/extend for user <code>${targetUserId}</code>:`,
+				{ reply_markup: keyboard, parse_mode: "HTML" },
+			);
+			return;
+		}
 
 		if (ctx.session.step === "awaiting_template_content") {
 			const key = ctx.session.editingTemplateKey!;

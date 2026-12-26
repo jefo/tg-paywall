@@ -22,6 +22,7 @@ import {
 	confirmPaymentCommand,
 	getFormattedMessageQuery,
 	revokeExpiredSubscriptionsCommand,
+	findExpiringSubscriptionsQuery,
 } from "./application";
 
 async function run() {
@@ -86,7 +87,8 @@ async function run() {
 
 		console.log(`📡 Webhook server listening on port ${server.port}`);
 
-		// Background expiration worker
+		// Background expiration & reminder worker
+		const remindedKeys = new Set<string>();
 		const runExpirationCheck = async () => {
 			try {
 				const stats = await revokeExpiredSubscriptionsCommand();
@@ -94,6 +96,42 @@ async function run() {
 					console.log(
 						`[EXPIRATION] Processed ${stats.processedCount}, revoked ${stats.revokedCount}`,
 					);
+					for (const detail of stats.details) {
+						try {
+							const expiredMsg = await getFormattedMessageQuery(
+								"subscription_expired",
+							);
+							await bot.api.sendMessage(detail.userId, expiredMsg, {
+								parse_mode: "HTML",
+							});
+						} catch (dmErr: unknown) {
+							const dmMsg =
+								dmErr instanceof Error ? dmErr.message : String(dmErr);
+							console.warn(
+								`[EXPIRATION] Could not notify ${detail.userId}: ${dmMsg}`,
+							);
+						}
+					}
+				}
+
+				const reminders = await findExpiringSubscriptionsQuery({
+					withinDays: 3,
+				});
+				for (const reminder of reminders) {
+					const key = `${reminder.subscriptionId}:${reminder.daysLeft}`;
+					if (remindedKeys.has(key)) continue;
+					try {
+						await bot.api.sendMessage(reminder.userId, reminder.message, {
+							parse_mode: "HTML",
+						});
+						remindedKeys.add(key);
+					} catch (dmErr: unknown) {
+						const dmMsg =
+							dmErr instanceof Error ? dmErr.message : String(dmErr);
+						console.warn(
+							`[REMINDER] Could not notify ${reminder.userId}: ${dmMsg}`,
+						);
+					}
 				}
 			} catch (e: unknown) {
 				const message = e instanceof Error ? e.message : String(e);

@@ -9,12 +9,18 @@ export const DEFAULT_TEMPLATES = {
 
 	join_declined:
 		"❌ <b>Access denied.</b>\n\nWe could not find an active subscription for your account. Open the bot menu to choose a plan.",
+
+	expiring_soon:
+		"⏰ <b>Your subscription expires in {{daysLeft}} day(s).</b>\n\nExpiration date: {{expiresAt}}. Renew anytime from the bot menu to keep access without interruption.",
+
+	subscription_expired:
+		"⌛ <b>Your subscription has expired.</b>\n\nYour access to the private channel has been removed. You can renew anytime from the bot menu and rejoin right away.",
 };
 
 export type TemplateKey = keyof typeof DEFAULT_TEMPLATES;
 
 /**
- * Query: Получить отформатированное сообщение по ключу шаблона.
+ * Query: Get a formatted message by template key.
  */
 export const getFormattedMessageQuery = async (
 	key: TemplateKey,

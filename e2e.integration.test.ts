@@ -13,11 +13,13 @@ import {
 	subscribeUserCommand,
 	confirmPaymentCommand,
 	revokeAccessCommand,
+	grantManualAccessCommand,
 	revokeExpiredSubscriptionsCommand,
 	updateTemplateCommand,
 	resetTemplateCommand,
 	listPlansQuery,
 	listActiveSubscriptionsQuery,
+	findExpiringSubscriptionsQuery,
 	findSubscriptionByUserIdQuery,
 	checkAccessQuery,
 	getFormattedMessageQuery,
@@ -410,5 +412,95 @@ describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram
 		expect(
 			await subAdapter.findAccessGrantsByUserId({ userId: "race_user" }),
 		).toHaveLength(1);
+	});
+
+	it("P1: grantManualAccessCommand grants new VIP access and extends existing active subscription", async () => {
+		const { planId } = await createPlanCommand({
+			name: "VIP Plan",
+			price: 2000,
+			currency: "RUB",
+			durationDays: 30,
+			channelId: "-100999888777",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
+		});
+
+		const first = await grantManualAccessCommand({
+			userId: "vip_1",
+			planId,
+			durationDays: 10,
+		});
+		expect(first.success).toBe(true);
+		expect(first.extended).toBe(false);
+		expect(first.inviteLink).toBe("https://t.me/+e2e_-100999888777");
+		expect(
+			await checkAccessQuery({ userId: "vip_1", resourceId: "-100999888777" }),
+		).toBe(true);
+
+		const second = await grantManualAccessCommand({
+			userId: "vip_1",
+			planId,
+			durationDays: 15,
+		});
+		expect(second.success).toBe(true);
+		expect(second.extended).toBe(true);
+		expect(second.subscriptionId).toBe(first.subscriptionId);
+		const diffDays = Math.round(
+			(second.expiresAt.getTime() - first.expiresAt.getTime()) /
+				(24 * 60 * 60 * 1000),
+		);
+		expect(diffDays).toBe(15);
+	});
+
+	it("P1: findExpiringSubscriptionsQuery returns only subscriptions expiring within horizon", async () => {
+		const { planId } = await createPlanCommand({
+			name: "Reminder Plan",
+			price: 500,
+			currency: "RUB",
+			durationDays: 30,
+			channelId: "-100123123123",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
+		});
+
+		const now = new Date("2026-12-26T12:00:00Z");
+		const dayMs = 24 * 60 * 60 * 1000;
+
+		const soon = await grantManualAccessCommand({ userId: "u_soon", planId });
+		const soonSub = await subAdapter.findSubscriptionById({
+			id: soon.subscriptionId,
+		});
+		await subAdapter.updateSubscription({
+			subscription: { ...soonSub!, expiresAt: new Date(now.getTime() + 2 * dayMs) },
+		});
+
+		const far = await grantManualAccessCommand({ userId: "u_far", planId });
+		const farSub = await subAdapter.findSubscriptionById({
+			id: far.subscriptionId,
+		});
+		await subAdapter.updateSubscription({
+			subscription: { ...farSub!, expiresAt: new Date(now.getTime() + 20 * dayMs) },
+		});
+
+		const past = await grantManualAccessCommand({ userId: "u_past", planId });
+		const pastSub = await subAdapter.findSubscriptionById({
+			id: past.subscriptionId,
+		});
+		await subAdapter.updateSubscription({
+			subscription: { ...pastSub!, expiresAt: new Date(now.getTime() - dayMs) },
+		});
+
+		const reminders = await findExpiringSubscriptionsQuery({
+			withinDays: 3,
+			now,
+		});
+		expect(reminders).toHaveLength(1);
+		expect(reminders[0].userId).toBe("u_soon");
+		expect(reminders[0].daysLeft).toBe(2);
+		expect(reminders[0].message).toContain("2 day(s)");
 	});
 });

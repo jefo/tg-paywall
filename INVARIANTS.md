@@ -8,7 +8,7 @@ Instead of relying on line coverage alone, TG Paywall defines "done" by a small 
 | **I2** | **A paying user always gets access** (pending record saved before payment call, Telegram invite created before final completion, retries self-heal if subscription is `active` without an `AccessGrant`, duplicate deliveries are idempotent) | ✅ Proven | `e2e.integration.test.ts` (`I2: self-heals on retry...`, `runs complete lifecycle...`), `paywall.test.ts` (`should handle duplicate payment confirmations idempotently`) |
 | **I3** | **Expired or revoked users lose access but can renew anytime** (background worker expires & kicks via `banChatMember` + `unbanChatMember(only_if_banned: true)`, re-subscription grants fresh access) | ✅ Proven | `e2e.integration.test.ts` (`runs complete lifecycle...`), `webhook-verifier.test.ts` (`RealTelegramAdapter.revokeTelegramAccess kicks...`) |
 | **I4** | **Concurrent webhook deliveries do not create duplicate invites or grants** (in-process per-`subscriptionId` serialization) | ✅ Proven | `e2e.integration.test.ts` (`I4: serializes concurrent confirmPaymentCommand...`) |
-| **I5** | **All storage adapters satisfy the same contract** | ⚠️ Partial | SQLite proven (`sqlite-adapters.test.ts`). PostgreSQL adapters are not yet tested in CI (no Postgres service container). |
+| **I5** | **All storage adapters satisfy the same contract** | ⏸ Deferred | SQLite proven (`sqlite-adapters.test.ts`). Postgres CI deferred until requested (YAGNI). |
 | **I6** | **Live Telegram UI smoke check** (`grammy-bot.ts` + real `BOT_TOKEN` + real channel permissions) | ⏳ Manual | See [docs/CLIENT_HANDOVER.md](docs/CLIENT_HANDOVER.md) checklist. |
 
 ## Known Scope Limits (Honest Multi-Instance Note)
