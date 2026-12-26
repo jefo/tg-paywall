@@ -1,4 +1,5 @@
 ---
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 import Layout from '../layouts/Layout.astro';
 import { CheckCircle2, Mail, MessageCircle, Calendar, Clock } from 'lucide-astro';
 ---
@@ -104,7 +105,7 @@ import { CheckCircle2, Mail, MessageCircle, Calendar, Clock } from 'lucide-astro
                   class="mt-1 w-4 h-4 text-[var(--color-brand-primary)] border-[var(--color-border-subtle)] rounded focus:ring-[var(--color-brand-primary)]"
                 />
                 <label for="consent" class="text-sm text-[var(--text-medium)]">
-                  Я согласен на обработку <a href="/privacy" class="text-[var(--color-brand-primary)] underline">персональных данных</a> *
+                  Я согласен на обработку <a href={`${base}/privacy`} class="text-[var(--color-brand-primary)] underline">персональных данных</a> *
                 </label>
               </div>
               

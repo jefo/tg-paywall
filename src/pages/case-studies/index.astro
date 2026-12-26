@@ -1,4 +1,5 @@
 ---
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 import Layout from '../../layouts/Layout.astro';
 import { ArrowRight, TrendingUp, DollarSign } from 'lucide-astro';
 
@@ -107,11 +108,11 @@ const caseStudies = [
               Мы собираем истории успеха наших клиентов. Первый кейс будет опубликован в ближайшее время.
             </p>
             <div class="flex flex-col sm:flex-row gap-4 justify-center">
-              <a href="/" class="btn btn-primary">
+              <a href={`${base}/`} class="btn btn-primary">
                 На главную
                 <ArrowRight class="w-5 h-5" />
               </a>
-              <a href="/contact" class="btn btn-secondary">
+              <a href={`${base}/contact`} class="btn btn-secondary">
                 Поделиться своей историей
               </a>
             </div>

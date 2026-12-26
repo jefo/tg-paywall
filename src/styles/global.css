@@ -67,129 +67,123 @@
 /* 
  * BASE STYLES 
  */
-:root {
-  color-scheme: light;
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    overflow-x: clip;
+  }
+
+  body {
+    font-family: var(--font-body);
+    background-color: var(--color-surface-base);
+    color: var(--text-medium);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    line-height: 1.6;
+    margin: 0;
+    overflow-x: clip;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-display);
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.1;
+    color: var(--text-high);
+    margin: 0;
+    overflow-wrap: break-word;
+  }
+
+  h1 { font-size: clamp(1.9rem, 5.5vw, 4.75rem); }
+  h2 { font-size: clamp(1.65rem, 4.5vw, 3.25rem); }
+  h3 { font-size: clamp(1.35rem, 3.5vw, 2.25rem); }
+
+  p {
+    color: var(--text-medium);
+    line-height: 1.7;
+    margin: 0;
+  }
+
+  a {
+    color: var(--color-brand-primary);
+    text-decoration: none;
+    transition: color 0.2s ease;
+  }
+
+  a:hover {
+    color: var(--color-brand-primary-dark);
+  }
 }
 
-html {
-  scroll-behavior: smooth;
-}
+@layer components {
+  .glass {
+    background: rgba(255, 255, 255, 0.75);
+    backdrop-filter: blur(12px) saturate(180%);
+    border: 1px solid rgba(255, 255, 255, 0.4);
+  }
 
-body {
-  font-family: var(--font-body);
-  background-color: var(--color-surface-base);
-  color: var(--text-medium);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  line-height: 1.6;
-  margin: 0;
-}
+  .glass-dark {
+    background: rgba(17, 24, 39, 0.75);
+    backdrop-filter: blur(12px) saturate(180%);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
 
-/* 
- * GLASSMORPHISM - Senior UI Utility
- */
-.glass {
-  background: rgba(255, 255, 255, 0.75);
-  backdrop-filter: blur(12px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.4);
-}
+  .secondary-label {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.15em;
+    color: var(--text-low);
+  }
 
-.glass-dark {
-  background: rgba(17, 24, 39, 0.75);
-  backdrop-filter: blur(12px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-}
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.6rem;
+    padding: 0.875rem 1.75rem;
+    font-weight: 600;
+    font-size: 1rem;
+    border-radius: var(--radius-lg);
+    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    cursor: pointer;
+    font-family: var(--font-body);
+    max-width: 100%;
+  }
 
-/* 
- * TYPOGRAPHY HIERARCHY - Opacity-based from skill.md
- */
-h1, h2, h3, h4, h5, h6 {
-  font-family: var(--font-display);
-  font-weight: 700;
-  letter-spacing: -0.025em;
-  line-height: 1.1;
-  color: var(--text-high);
-  margin: 0;
-}
+  .btn-primary {
+    background: var(--color-brand-primary);
+    color: white;
+    border: 1px solid transparent;
+  }
 
-h1 { font-size: clamp(2.75rem, 6vw, 5rem); }
-h2 { font-size: clamp(2.25rem, 5vw, 3.5rem); }
-h3 { font-size: clamp(1.75rem, 4vw, 2.5rem); }
+  .btn-primary:hover {
+    background: var(--color-brand-primary-dark);
+    color: white;
+    transform: translateY(-2px) scale(1.02);
+    box-shadow: 0 10px 25px -5px rgba(37, 99, 235, 0.4);
+  }
 
-p {
-  color: var(--text-medium);
-  line-height: 1.7;
-  margin: 0;
-}
+  .btn-secondary {
+    background: white;
+    color: var(--text-high);
+    border: 1px solid var(--color-border-medium);
+  }
 
-/* 
- * SECONDARY LABEL - Technical accent style
- */
-.secondary-label {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  text-transform: uppercase;
-  letter-spacing: 0.15em;
-  color: var(--text-low);
-}
+  .btn-secondary:hover {
+    background: var(--color-surface-soft);
+    border-color: var(--text-high);
+    transform: translateY(-1px);
+  }
 
-/* 
- * LINKS
- */
-a {
-  color: var(--color-brand-primary);
-  text-decoration: none;
-  transition: color 0.2s ease;
-}
-
-a:hover {
-  color: var(--color-brand-primary-dark);
-}
-
-/* 
- * BUTTONS - Consistent styling with Rhyming Radius
- */
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.6rem;
-  padding: 0.875rem 1.75rem;
-  font-weight: 600;
-  font-size: 1rem;
-  border-radius: var(--radius-lg);
-  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-  cursor: pointer;
-  border: none;
-  font-family: var(--font-body);
-}
-
-.btn-primary {
-  background: var(--color-brand-primary);
-  color: white;
-}
-
-.btn-primary:hover {
-  background: var(--color-brand-primary-dark);
-  transform: translateY(-2px) scale(1.02);
-  box-shadow: 0 10px 25px -5px rgba(37, 99, 235, 0.4);
-}
-
-.btn-secondary {
-  background: white;
-  color: var(--text-high);
-  border: 1px solid var(--color-border-medium);
-}
-
-.btn-secondary:hover {
-  background: var(--color-surface-soft);
-  border-color: var(--text-high);
-  transform: translateY(-1px);
-}
-
-.btn-large {
-  padding: 1.125rem 2.25rem;
-  font-size: 1.125rem;
+  .btn-large {
+    padding: 1.0rem 1.75rem;
+    font-size: 1.05rem;
+  }
 }
 
 /* 

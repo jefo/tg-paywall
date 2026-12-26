@@ -1,4 +1,5 @@
 ---
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 import Layout from '../../layouts/Layout.astro';
 import { Book, FileText, Video, Code } from 'lucide-astro';
 ---
@@ -29,7 +30,7 @@ import { Book, FileText, Video, Code } from 'lucide-astro';
       <div class="container max-w-7xl">
         <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-8">
           <!-- Getting Started -->
-          <a href="/docs/getting-started" class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
+          <a href={`${base}/docs/getting-started`} class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
             <div class="w-12 h-12 rounded-xl bg-blue-100 flex items-center justify-center mb-6">
               <Book class="w-6 h-6 text-blue-600" />
             </div>
@@ -42,7 +43,7 @@ import { Book, FileText, Video, Code } from 'lucide-astro';
           </a>
 
           <!-- API Reference -->
-          <a href="/docs/api" class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
+          <a href={`${base}/docs/api`} class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
             <div class="w-12 h-12 rounded-xl bg-green-100 flex items-center justify-center mb-6">
               <Code class="w-6 h-6 text-green-600" />
             </div>
@@ -55,7 +56,7 @@ import { Book, FileText, Video, Code } from 'lucide-astro';
           </a>
 
           <!-- Integration Guides -->
-          <a href="/docs/integrations" class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
+          <a href={`${base}/docs/integrations`} class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
             <div class="w-12 h-12 rounded-xl bg-purple-100 flex items-center justify-center mb-6">
               <FileText class="w-6 h-6 text-purple-600" />
             </div>
@@ -68,7 +69,7 @@ import { Book, FileText, Video, Code } from 'lucide-astro';
           </a>
 
           <!-- Webhooks -->
-          <a href="/docs/webhooks" class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
+          <a href={`${base}/docs/webhooks`} class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
             <div class="w-12 h-12 rounded-xl bg-amber-100 flex items-center justify-center mb-6">
               <svg class="w-6 h-6 text-amber-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
@@ -83,7 +84,7 @@ import { Book, FileText, Video, Code } from 'lucide-astro';
           </a>
 
           <!-- SDK & Libraries -->
-          <a href="/docs/sdk" class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
+          <a href={`${base}/docs/sdk`} class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
             <div class="w-12 h-12 rounded-xl bg-red-100 flex items-center justify-center mb-6">
               <svg class="w-6 h-6 text-red-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4" />
@@ -98,7 +99,7 @@ import { Book, FileText, Video, Code } from 'lucide-astro';
           </a>
 
           <!-- Video Tutorials -->
-          <a href="/docs/tutorials" class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
+          <a href={`${base}/docs/tutorials`} class="card p-8 group hover:border-[var(--color-brand-primary)] transition-all">
             <div class="w-12 h-12 rounded-xl bg-indigo-100 flex items-center justify-center mb-6">
               <Video class="w-6 h-6 text-indigo-600" />
             </div>
@@ -121,10 +122,10 @@ import { Book, FileText, Video, Code } from 'lucide-astro';
           Мы активно работаем над полной документацией. Следите за обновлениями в нашем блоге.
         </p>
         <div class="flex flex-col sm:flex-row gap-4 justify-center">
-          <a href="/blog" class="btn btn-primary">
+          <a href={`${base}/blog`} class="btn btn-primary">
             Читать блог
           </a>
-          <a href="/contact" class="btn btn-secondary">
+          <a href={`${base}/contact`} class="btn btn-secondary">
             Запросить документацию
           </a>
         </div>
