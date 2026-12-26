@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+
+# Runtime data
+*.sqlite
+*.sqlite-*
+*.db
+data/
+
+# Build output
+dist/
+.astro/
+*.tsbuildinfo
+
+# Logs
+*.log
+logs/

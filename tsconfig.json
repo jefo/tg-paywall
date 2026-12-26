@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "noEmit": true,
+    "types": ["bun-types"],
+    "paths": {
+      "@sotajs/core": ["./vendor/sotajs/index.ts"]
+    }
+  },
+  "include": [
+    "*.ts",
+    "domain/**/*.ts",
+    "application/**/*.ts",
+    "infrastructure/**/*.ts",
+    "scripts/**/*.ts",
+    "vendor/sotajs/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", "promo-landing"]
+}

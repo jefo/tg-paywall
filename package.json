@@ -1,0 +1,24 @@
+{
+  "name": "tg-paywall",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Open-source Telegram subscription bot: payment, access, expiration, revoke.",
+  "scripts": {
+    "start": "bun run index.ts",
+    "dev": "bun run dev.ts",
+    "demo": "bun run demo-payment-app.ts",
+    "test": "bun test paywall.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@ngrok/ngrok": "^1.7.0",
+    "grammy": "^1.41.1",
+    "pg": "^8.20.0",
+    "zod": "^4.1.9"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.0.0"
+  }
+}
