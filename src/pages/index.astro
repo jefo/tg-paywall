@@ -105,7 +105,7 @@ const faqs = [
     <section class="relative pt-16 pb-20 md:pt-24 md:pb-28 overflow-hidden">
       <div class="container">
         <div class="grid lg:grid-cols-12 gap-12 items-center">
-          <div class="lg:col-span-7">
+          <div class="lg:col-span-7 min-w-0">
             <div class="inline-flex items-center gap-2 px-3.5 py-1.5 bg-blue-50 border border-blue-100 rounded-full mb-6 max-w-full">
               <span class="w-2 h-2 rounded-full bg-emerald-500 status-pulse shrink-0"></span>
               <span class="font-mono text-xs font-medium text-blue-800 truncate">
@@ -162,7 +162,7 @@ const faqs = [
           </div>
 
           <!-- Right column: honest terminal preview -->
-          <div class="lg:col-span-5">
+          <div class="lg:col-span-5 min-w-0">
             <div class="rounded-2xl bg-[#0F172A] text-slate-100 p-6 shadow-2xl border border-slate-800 font-mono text-xs sm:text-sm leading-relaxed overflow-x-auto">
               <div class="flex items-center justify-between pb-4 mb-4 border-b border-slate-800">
                 <div class="flex gap-1.5">
@@ -293,7 +293,7 @@ const faqs = [
     <section id="architecture" class="py-20 md:py-24">
       <div class="container">
         <div class="grid lg:grid-cols-12 gap-12 items-start">
-          <div class="lg:col-span-6">
+          <div class="lg:col-span-6 min-w-0">
             <div class="secondary-label mb-3">Архитектура · Hexagonal + DDD</div>
             <h2 class="mb-5">Домен отдельно от Telegram и платёжек — не превращается в AI-спагетти</h2>
             <p class="text-[var(--text-medium)] mb-5">
@@ -326,8 +326,8 @@ const faqs = [
             </a>
           </div>
 
-          <div class="lg:col-span-6">
-            <div class="rounded-2xl bg-slate-50 border border-[var(--color-border-subtle)] p-6 font-mono text-xs sm:text-sm overflow-x-auto">
+          <div class="lg:col-span-6 min-w-0">
+            <div class="rounded-2xl bg-slate-50 border border-[var(--color-border-subtle)] p-6 font-mono text-xs sm:text-sm overflow-x-auto max-w-full">
               <pre class="m-0 text-slate-700 leading-relaxed"><code>domain/
   money.value-object.ts        # XTR (0 dec) vs fiat (2 dec)
   plan.aggregate.ts            # resources[] multi-chat bundles
@@ -360,26 +360,26 @@ infrastructure/
         </div>
 
         <div class="grid md:grid-cols-3 gap-6 mb-8">
-          <div class="card p-6">
+          <div class="card p-6 min-w-0">
             <div class="font-mono text-xs text-blue-600 font-bold mb-2">ШАГ 1</div>
             <h3 class="text-base font-bold mb-2">Клонируйте и проверьте</h3>
-            <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg text-xs font-mono overflow-x-auto m-0"><code>git clone https://github.com/jefo/tg-paywall.git
+            <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg text-xs font-mono overflow-x-auto max-w-full m-0"><code>git clone https://github.com/jefo/tg-paywall.git
 cd tg-paywall
 bun install &amp;&amp; bun test</code></pre>
           </div>
 
-          <div class="card p-6">
+          <div class="card p-6 min-w-0">
             <div class="font-mono text-xs text-blue-600 font-bold mb-2">ШАГ 2</div>
             <h3 class="text-base font-bold mb-2">Заполните .env</h3>
-            <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg text-xs font-mono overflow-x-auto m-0"><code>cp .env.example .env
+            <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg text-xs font-mono overflow-x-auto max-w-full m-0"><code>cp .env.example .env
 # BOT_TOKEN, ADMIN_ID,
 # APP_NAME, PAYMENT_PROVIDER</code></pre>
           </div>
 
-          <div class="card p-6">
+          <div class="card p-6 min-w-0">
             <div class="font-mono text-xs text-blue-600 font-bold mb-2">ШАГ 3</div>
             <h3 class="text-base font-bold mb-2">Запустите в Docker</h3>
-            <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg text-xs font-mono overflow-x-auto m-0"><code>docker compose up -d --build
+            <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg text-xs font-mono overflow-x-auto max-w-full m-0"><code>docker compose up -d --build
 curl localhost:4000/health</code></pre>
           </div>
         </div>
