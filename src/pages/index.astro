@@ -21,32 +21,32 @@ const clientFeatures = [
   {
     icon: Sliders,
     title: "Свой бот и тексты без программиста",
-    desc: "Бот работает под именем и брендом клиента (@Client_Bot). Приветствия, сообщения об оплате, напоминания и отказы клиент редактирует сам прямо в /admin.",
+    desc: "Бот работает под брендом клиента (@Client_Bot). Приветствия, сообщения об оплате, напоминания и отказы клиент правит сам прямо в /admin.",
   },
   {
     icon: Boxes,
-    title: "Один тариф — сразу канал и чат",
-    desc: "Подписка может открывать доступ одновременно в несколько ресурсов (например, закрытый канал + чат участников) и так же синхронно закрывать его.",
+    title: "Один тариф — канал и чат сразу",
+    desc: "Подписка открывает доступ сразу в несколько ресурсов (например, закрытый канал + чат) и так же синхронно отзывает его по сроку.",
   },
   {
     icon: Lock,
-    title: "Защита от слива ссылок",
-    desc: "Бот выдаёт ссылки с режимом заявок и автоматически одобряет вход только тем, кто реально оплатил. Переслать ссылку другу не сработает.",
+    title: "Защита от пересылки ссылок",
+    desc: "Бот создаёт ссылки с режимом заявок и одобряет вход только оплатившим. Переслать ссылку другу не получится.",
   },
   {
     icon: Clock,
-    title: "Напоминания и авто-исключение",
-    desc: "За 3 дня до окончания бот напоминает продлить доступ. После истечения срока аккуратно удаляет из канала — без вечного бана, чтобы клиент мог вернуться в 1 клик.",
+    title: "Напоминания и авто-отзыв",
+    desc: "За 3 дня до окончания бот напоминает о продлении, а после истечения срока удаляет из канала — с возможностью вернуться после новой оплаты.",
   },
   {
     icon: Gift,
     title: "Ручная выдача VIP и продление",
-    desc: "Клиент может выдать бесплатный доступ партнёру или продлить подписку после ручного перевода прямо из /admin за 10 секунд.",
+    desc: "Выдать бесплатный доступ партнёру или продлить подписку после ручного перевода можно в /admin за пару кликов.",
   },
   {
     icon: FileCheck,
-    title: "Готовые диплинки для постов и рекламы",
-    desc: "Для каждого тарифа бот генерирует прямую ссылку (?start=planId) — подписчик сразу попадает на оплату нужного пакета.",
+    title: "Прямые ссылки на каждый тариф",
+    desc: "Для каждого плана бот генерирует диплинк (?start=planId) для постов и рекламы — подписчик сразу попадает на оплату нужного тарифа.",
   },
 ];
 
@@ -55,21 +55,21 @@ const paymentGroups = [
     icon: Sparkles,
     badge: "Старт без ИП",
     title: "Telegram Stars (XTR)",
-    desc: "Нативная оплата прямо внутри Telegram. Не нужны юрлицо, онлайн-касса и даже внешний вебхук — идеально для быстрого запуска.",
+    desc: "Нативная оплата внутри Telegram. Не нужны юрлицо, онлайн-касса и даже внешний вебхук — самый быстрый способ запустить первый поток.",
     providers: ["Telegram Stars"],
   },
   {
     icon: CreditCard,
     badge: "РФ и 54-ФЗ",
-    title: "Российские карты и СБП",
-    desc: "Оплата картами РФ и через СБП. Фискальные чеки по 54-ФЗ отправляет сам провайдер через подключённую онлайн-кассу клиента.",
+    title: "Российские провайдеры",
+    desc: "Оплата картами РФ и способами, включёнными в кассе клиента. Фискальные чеки по 54-ФЗ отправляет сам провайдер.",
     providers: ["ЮKassa", "Robokassa", "Prodamus"],
   },
   {
     icon: Globe,
-    badge: "Весь мир + кастом",
-    title: "Зарубежные карты и свой провайдер",
-    desc: "Приём оплат по всему миру через Stripe Checkout. Нужен CryptoBot, Tribute или своя платёжка клиента — подключается одним модулем.",
+    badge: "Мир + кастом",
+    title: "Зарубежные карты и свой адаптер",
+    desc: "Приём оплат по миру через Stripe Checkout. Нужен CryptoBot, Tribute или свой шлюз — подключается одним адаптером без правки бота.",
     providers: ["Stripe", "Свой адаптер"],
   },
 ];
@@ -78,64 +78,64 @@ const workflowSteps = [
   {
     step: "01",
     title: "Собираете данные у клиента",
-    desc: "Токен бота из @BotFather, ID канала/чата, ключи платёжки и название бренда — по готовому чек-листу CLIENT_HANDOVER.md.",
+    desc: "Токен из @BotFather, ID канала/чата, ключи платёжки и название бренда — по готовому чек-листу CLIENT_HANDOVER.md.",
   },
   {
     step: "02",
     title: "Заполняете .env под бренд",
-    desc: "Название проекта, валюта, провайдер и секреты вебхука. Никаких правок в коде для типового запуска.",
+    desc: "Название, валюта, провайдер и секреты вебхука. Для типового запуска править код не нужно.",
   },
   {
     step: "03",
     title: "Поднимаете на VPS клиента",
-    desc: "Одна команда docker compose up -d --build на самом простом сервере за $3–5/мес. База SQLite и healthcheck работают из коробки.",
+    desc: "Одна команда docker compose up -d --build на сервере за $3–5/мес. База SQLite и healthcheck уже настроены.",
   },
   {
     step: "04",
     title: "Передаёте управление в /admin",
-    desc: "Клиент сам создаёт тарифы, правит тексты и выдаёт VIP-доступы, а вы остаётесь на поддержке или доработках.",
+    desc: "Клиент сам создаёт тарифы, правит тексты и выдаёт VIP-доступы, а вы зарабатываете на внедрении и поддержке.",
   },
 ];
 
 const reliabilityPoints = [
   {
     title: "Нельзя подделать оплату",
-    desc: "Каждый входящий вебхук проходит криптографическую проверку подписи провайдера и сверку суммы/валюты с заказом.",
+    desc: "Каждый входящий вебхук проверяется криптографической подписью провайдера (timingSafeEqual) со сверкой суммы и валюты заказа.",
   },
   {
-    title: "Заплативший не потеряет доступ при сбое",
-    desc: "Если Telegram API временно недоступен, повторный вебхук безопасно довыдаст инвайт без дублирования.",
+    title: "Оплата не пропадает при сбое Telegram",
+    desc: "Заказ сохраняется до перехода к оплате. Если Telegram API временно недоступен, повторный вебхук безопасно довыдаёт инвайт без дублей.",
   },
   {
     title: "Без вечных банов после истечения",
-    desc: "Истёкший подписчик удаляется из канала, но не попадает в чёрный список — при повторной оплате доступ открывается сразу.",
+    desc: "При отзыве бот удаляет пользователя и сразу снимает бан (ban + unban only_if_banned), поэтому он спокойно возвращается при продлении.",
   },
   {
-    title: "Легко дописывать кастом под клиента",
-    desc: "Чистый модульный TypeScript без спагетти: можно добавить CRM, промокоды или новую платёжку, не ломая существующую логику.",
+    title: "Модульный TypeScript под доработки",
+    desc: "Бизнес-логика отделена от Telegram и платёжек: легко дописывать CRM, промокоды или новый шлюз без риска сломать ядро.",
   },
 ];
 
 const faqs = [
   {
-    q: "Можно ли использовать код коммерчески и продавать внедрение клиентам?",
-    a: "Да. Лицензия MIT разрешает бесплатно использовать код в коммерческих проектах: вы ставите бота клиенту на его сервер, брендируете и берёте оплату за запуск, поддержку и доработки. 0% комиссии платформе.",
+    q: "Можно ли продавать внедрение клиентам по лицензии MIT?",
+    a: "Да. Лицензия MIT разрешает коммерческое использование без ограничений: ставите бота на сервер клиента, брендируете и берёте оплату за запуск, поддержку и доработки. 0% комиссии платформе.",
   },
   {
-    q: "Как решается вопрос с 54-ФЗ и чеками в РФ?",
-    a: "Бот не принимает деньги на себя — он создаёт заказ у платёжного провайдера клиента (ЮKassa, Robokassa, Prodamus). Чеки по 54-ФЗ формирует провайдер через онлайн-кассу клиента. Если клиент хочет стартовать без ИП и кассы — используйте нативные Telegram Stars.",
+    q: "Как решается 54-ФЗ и фискализация в РФ?",
+    a: "Бот не принимает деньги на себя, а создаёт заказ у провайдера клиента (ЮKassa, Robokassa, Prodamus). Чеки по 54-ФЗ отправляет провайдер через онлайн-кассу клиента. Для запуска без ИП и кассы есть Telegram Stars.",
   },
   {
-    q: "Какой сервер нужен клиенту и сколько стоит хостинг?",
-    a: "Достаточно самого простого VPS (1 vCPU, 512 MB–1 GB RAM, $3–5/мес) с Docker. По умолчанию используется SQLite в одном контейнере — не нужно поднимать и администрировать отдельный сервер БД.",
+    q: "Какой сервер нужен клиенту?",
+    a: "Хватит минимального VPS (1 vCPU, 512 MB–1 GB RAM, $3–5/мес) с Docker. По умолчанию используется SQLite в одном контейнере — отдельный сервер БД не требуется.",
   },
   {
-    q: "Что если клиент попросит свою платёжку, CRM или промокоды?",
-    a: "Кодовая база разделена на независимые модули с чёткими интерфейсами. Новая платёжка добавляется одним файлом-адаптером без правок в боте и логике подписок. Инструкция лежит в CONTRIBUTING.md.",
+    q: "Что если клиенту нужна своя платёжка, CRM или промокоды?",
+    a: "Код разделён на независимые модули с явными портами. Новый платёжный шлюз добавляется одним файлом-адаптером без правок в боте и логике подписок. Подробности — в CONTRIBUTING.md.",
   },
   {
-    q: "Как обновлять бота у уже запущенных клиентов?",
-    a: "Все настройки клиента живут в .env, а данные — в ./data/paywall.sqlite (смонтированном в Docker volume). Обновление сводится к git pull и docker compose up -d --build.",
+    q: "Как обновлять уже запущенных клиентских ботов?",
+    a: "Настройки лежат в .env, база — в ./data/paywall.sqlite (Docker volume). Обновление занимает минуту: git pull и docker compose up -d --build.",
   },
 ];
 ---
@@ -160,8 +160,8 @@ const faqs = [
             </h1>
 
             <p class="text-lg md:text-xl text-[var(--text-medium)] mb-8 max-w-2xl leading-relaxed">
-              Поднимаете клиенту брендированного бота за 15 минут вместо 30 часов разработки с нуля.
-              <strong>0% комиссии платформе</strong> — код, бот и база подписчиков полностью принадлежат клиенту.
+              Клонируете под проект клиента, заполняете <code class="font-mono text-sm bg-slate-100 px-1.5 py-0.5 rounded">.env</code> и поднимаете в Docker.
+              <strong>0% комиссии платформе</strong> — код, бот и база подписчиков полностью у клиента.
             </p>
 
             <div class="flex flex-col sm:flex-row gap-3 mb-10">
@@ -180,18 +180,17 @@ const faqs = [
               </a>
             </div>
 
-            <!-- 4 product metrics (no internal test/invariant jargon) -->
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-6 border-t border-[var(--color-border-subtle)]">
               <div>
                 <div class="font-display font-bold text-2xl text-[var(--text-high)]">0%</div>
-                <div class="text-xs font-mono text-[var(--text-low)]">комиссия с оборота</div>
+                <div class="text-xs font-mono text-[var(--text-low)]">комиссия платформе</div>
               </div>
               <div>
                 <div class="font-display font-bold text-2xl text-[var(--text-high)]">15 мин</div>
                 <div class="text-xs font-mono text-[var(--text-low)]">запуск в Docker</div>
               </div>
               <div>
-                <div class="font-display font-bold text-2xl text-[var(--text-high)]">5+</div>
+                <div class="font-display font-bold text-2xl text-[var(--text-high)]">5</div>
                 <div class="text-xs font-mono text-[var(--text-low)]">платёжек (РФ + мир)</div>
               </div>
               <div>
@@ -209,7 +208,7 @@ const faqs = [
                   <span class="w-3 h-3 rounded-full bg-amber-400/80"></span>
                   <span class="w-3 h-3 rounded-full bg-emerald-400/80"></span>
                 </div>
-                <span class="text-slate-400 text-xs">client-bot · deploy</span>
+                <span class="text-slate-400 text-xs">tg-paywall · quick start</span>
               </div>
               <pre class="m-0 whitespace-pre-wrap break-words text-slate-200"><code><span class="text-slate-500"># 1. Клонируете под проект клиента</span>
 <span class="text-emerald-400">$</span> git clone https://github.com/jefo/tg-paywall.git
@@ -218,23 +217,23 @@ const faqs = [
 <span class="text-slate-500"># 2. Пробуете локальную симуляцию (без токена)</span>
 <span class="text-emerald-400">$</span> bun install &amp;&amp; bun run start
 
-<span class="text-slate-500"># 3. Поднимаете клиенту на VPS</span>
+<span class="text-slate-500"># 3. Поднимаете на VPS клиента</span>
 <span class="text-emerald-400">$</span> docker compose up -d --build
-<span class="text-sky-400">  ✓ @ClientBrand_Bot online · Webhook :4000</span></code></pre>
+<span class="text-emerald-400">$</span> curl http://localhost:4000/health</code></pre>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 2. COMPARISON: WHY FOR INTEGRATORS -->
+    <!-- 2. COMPARISON -->
     <section id="comparison" class="py-20 bg-[var(--color-surface-soft)] border-y border-[var(--color-border-subtle)]">
       <div class="container">
         <div class="max-w-3xl mb-12">
           <div class="secondary-label mb-3">Выгода для интегратора</div>
-          <h2 class="mb-4">Своя сборка с нуля vs Сервисы с комиссией vs TG Paywall</h2>
+          <h2 class="mb-4">Три способа запустить платный канал клиенту</h2>
           <p class="text-[var(--text-medium)]">
-            Когда клиент просит монетизацию канала, у вас три пути. TG Paywall даёт скорость готового сервиса и маржинальность заказной разработки.
+            TG Paywall объединяет скорость готового сервиса и маржинальность заказной разработки.
           </p>
         </div>
 
@@ -244,8 +243,8 @@ const faqs = [
             <h3 class="text-xl font-bold mb-4">20–40 часов работы</h3>
             <ul class="space-y-3 text-sm text-[var(--text-medium)]">
               <li>• Каждый раз заново писать вебхуки, подписи и крон</li>
-              <li>• Ловить крайние случаи с банами и повторными оплатами в проде</li>
-              <li>• Сложно продать недорого — клиент уходит к конкурентам</li>
+              <li>• Ловить сбои с банами и повторными оплатами в проде</li>
+              <li>• Дорого для клиента и низкая повторяемость для вас</li>
             </ul>
           </div>
 
@@ -253,9 +252,9 @@ const faqs = [
             <div class="font-mono text-xs text-slate-500 font-bold mb-2 uppercase">Tribute / Paywall.pw</div>
             <h3 class="text-xl font-bold mb-4">5–10% с оборота клиента</h3>
             <ul class="space-y-3 text-sm text-[var(--text-medium)]">
-              <li>• Крупный клиент теряет тысячи рублей/долларов ежемесячно</li>
-              <li>• Нет кастомизации под CRM и процессы заказчика</li>
-              <li>• Вам как разработчику не на чем зарабатывать</li>
+              <li>• Клиент отдаёт процент с каждой оплаты каждый месяц</li>
+              <li>• Нельзя дописать интеграцию под CRM или процессы заказчика</li>
+              <li>• Интегратору не на чем зарабатывать</li>
             </ul>
           </div>
 
@@ -265,7 +264,7 @@ const faqs = [
             <ul class="space-y-3 text-sm text-[var(--text-high)] font-medium">
               <li class="flex items-start gap-2">
                 <CheckCircle2 class="w-4 h-4 text-emerald-500 shrink-0 mt-1" />
-                <span>Запускаете под брендом клиента за один вечер</span>
+                <span>Разворачиваете под брендом клиента за один вечер</span>
               </li>
               <li class="flex items-start gap-2">
                 <CheckCircle2 class="w-4 h-4 text-emerald-500 shrink-0 mt-1" />
@@ -281,14 +280,14 @@ const faqs = [
       </div>
     </section>
 
-    <!-- 3. WHAT YOUR CLIENT GETS -->
+    <!-- 3. CLIENT VALUE -->
     <section id="client-value" class="py-20 md:py-24">
       <div class="container">
         <div class="max-w-3xl mb-14">
           <div class="secondary-label mb-3">Что получает ваш клиент</div>
           <h2 class="mb-4">Полный цикл подписки без ручной рутины</h2>
           <p class="text-[var(--text-medium)]">
-            Всё, что автор канала ожидает от платного клуба — и удобная админка в Telegram, чтобы клиент не дёргал вас по каждой мелочи.
+            Всё нужное автору закрытого канала — и встроенная админка в Telegram, чтобы клиент сам управлял тарифами и текстами.
           </p>
         </div>
 
@@ -306,14 +305,14 @@ const faqs = [
       </div>
     </section>
 
-    <!-- 4. PAYMENTS & GEOGRAPHY -->
+    <!-- 4. PAYMENTS -->
     <section id="payments" class="py-20 bg-[var(--color-surface-soft)] border-y border-[var(--color-border-subtle)]">
       <div class="container">
         <div class="max-w-3xl mb-12">
           <div class="secondary-label mb-3">Платёжки и география</div>
           <h2 class="mb-4">РФ с 54-ФЗ, зарубежные карты и старт без ИП</h2>
           <p class="text-[var(--text-medium)]">
-            Выбираете провайдера под конкретного клиента в одной переменной <code class="font-mono text-sm">PAYMENT_PROVIDER</code>.
+            Провайдер переключается под клиента одной переменной <code class="font-mono text-sm">PAYMENT_PROVIDER</code>.
           </p>
         </div>
 
@@ -343,14 +342,14 @@ const faqs = [
       </div>
     </section>
 
-    <!-- 5. INTEGRATOR WORKFLOW -->
+    <!-- 5. WORKFLOW -->
     <section id="workflow" class="py-20 md:py-24">
       <div class="container">
         <div class="max-w-3xl mb-12">
           <div class="secondary-label mb-3">Процесс внедрения</div>
           <h2 class="mb-4">От заявки клиента до работающего бота за 4 шага</h2>
           <p class="text-[var(--text-medium)]">
-            В репозитории уже лежит готовый чек-лист передачи проекта клиенту (<code class="font-mono text-sm">docs/CLIENT_HANDOVER.md</code>).
+            В репозитории лежит готовый чек-лист передачи проекта (<code class="font-mono text-sm">docs/CLIENT_HANDOVER.md</code>).
           </p>
         </div>
 
@@ -366,14 +365,14 @@ const faqs = [
       </div>
     </section>
 
-    <!-- 6. PRODUCTION RELIABILITY (outcome-focused, no internal jargon) -->
+    <!-- 6. RELIABILITY -->
     <section id="reliability" class="py-20 bg-[#0F172A] text-white">
       <div class="container">
         <div class="max-w-3xl mb-12">
           <div class="font-mono text-xs uppercase tracking-widest text-blue-400 mb-3">Надёжность в продакшене</div>
-          <h2 class="text-white mb-4">Решение, которое не стыдно сдать клиенту</h2>
+          <h2 class="text-white mb-4">Закрыты типовые сбои продакшена</h2>
           <p class="text-slate-300">
-            Основные проблемы подписных ботов — поддельные вебхуки, пропавшие инвайты и вечные баны — закрыты на уровне архитектуры и проверяются автоматически.
+            Поддельные вебхуки, пропавшие инвайты и вечные баны закрыты в коде и проверяются автоматическими тестами на каждый коммит.
           </p>
         </div>
 
@@ -434,7 +433,7 @@ const faqs = [
       <div class="container max-w-3xl text-center">
         <h2 class="text-white mb-5">Попробуйте локально за 2 минуты</h2>
         <p class="text-lg text-slate-300 mb-9 max-w-2xl mx-auto">
-          Клонируйте репозиторий и запустите консольную симуляцию — даже без токена бота. Готово к первому клиентскому проекту.
+          Клонируйте репозиторий и запустите консольную симуляцию — даже без токена бота.
         </p>
         <div class="flex flex-col sm:flex-row gap-4 justify-center">
           <a
