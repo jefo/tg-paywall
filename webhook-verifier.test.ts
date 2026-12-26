@@ -26,7 +26,7 @@ describe("Webhook Verification Security", () => {
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({
 				event: "payment.succeeded",
-				object: { id: "pay_1", metadata: { subscriptionId: "sub_1" } },
+				object: { id: "pay_1", metadata: { orderId: "ord_1" } },
 			}),
 		});
 		await expect(verifyAndParsePaymentWebhook(req, BASE_CONFIG)).rejects.toThrow(
@@ -43,21 +43,34 @@ describe("Webhook Verification Security", () => {
 			},
 			body: JSON.stringify({
 				event: "payment.succeeded",
-				object: { id: "pay_1", metadata: { subscriptionId: "sub_1" } },
+				object: {
+					id: "pay_1",
+					amount: { value: "990.00", currency: "RUB" },
+					metadata: { orderId: "ord_1" },
+				},
 			}),
 		});
 		const res = await verifyAndParsePaymentWebhook(req, BASE_CONFIG);
 		expect(res).toEqual({
 			provider: "yookassa",
-			subscriptionId: "sub_1",
+			orderId: "ord_1",
 			externalPaymentId: "pay_1",
+			paidAmount: 990,
+			paidCurrency: "RUB",
 		});
 	});
 
-	it("rejects forged Stripe payload and accepts valid Stripe-Signature", async () => {
+	it("rejects forged/replayed Stripe payloads and accepts valid Stripe-Signature", async () => {
 		const rawBody = JSON.stringify({
 			type: "checkout.session.completed",
-			data: { object: { id: "cs_1", client_reference_id: "sub_stripe" } },
+			data: {
+				object: {
+					id: "cs_1",
+					client_reference_id: "ord_stripe",
+					amount_total: 150000,
+					currency: "rub",
+				},
+			},
 		});
 		const forged = new Request("http://localhost/webhook/payment", {
 			method: "POST",
@@ -85,9 +98,10 @@ describe("Webhook Verification Security", () => {
 		});
 		const res = await verifyAndParsePaymentWebhook(valid, BASE_CONFIG);
 		expect(res.provider).toBe("stripe");
-		expect(res.subscriptionId).toBe("sub_stripe");
+		expect(res.orderId).toBe("ord_stripe");
+		expect(res.paidAmount).toBe(1500);
+		expect(res.paidCurrency).toBe("RUB");
 
-		// I1: Replayed signature older than tolerance window (300s) MUST be rejected.
 		const oldT = String(Math.floor(Date.now() / 1000) - 600);
 		const oldV1 = createHmac("sha256", "whsec_test")
 			.update(`${oldT}.${rawBody}`)
@@ -107,13 +121,13 @@ describe("Webhook Verification Security", () => {
 
 	it("verifies Robokassa MD5 SignatureValue", async () => {
 		const sig = createHash("md5")
-			.update("100.00:42:robo_pass2:shp_subscriptionId=sub_robo")
+			.update("100.00:42:robo_pass2:shp_orderId=ord_robo")
 			.digest("hex");
 		const body = new URLSearchParams({
 			OutSum: "100.00",
 			InvId: "42",
 			SignatureValue: sig,
-			shp_subscriptionId: "sub_robo",
+			shp_orderId: "ord_robo",
 		}).toString();
 
 		const req = new Request("http://localhost/webhook/payment", {
@@ -124,16 +138,16 @@ describe("Webhook Verification Security", () => {
 		const res = await verifyAndParsePaymentWebhook(req, BASE_CONFIG);
 		expect(res).toEqual({
 			provider: "robokassa",
-			subscriptionId: "sub_robo",
+			orderId: "ord_robo",
 			externalPaymentId: "42",
+			paidAmount: 100,
 		});
 	});
 
 	it("verifies Prodamus HMAC-SHA256 Sign header", async () => {
 		const rawBody = JSON.stringify({
 			sys: "tg_paywall",
-			subscriptionId: "sub_prod",
-			order_id: "ord_1",
+			order_id: "ord_prod",
 			out_sum: "500.00",
 		});
 		const sign = createHmac("sha256", "prodamus_secret")
@@ -146,11 +160,12 @@ describe("Webhook Verification Security", () => {
 		});
 		const res = await verifyAndParsePaymentWebhook(req, BASE_CONFIG);
 		expect(res.provider).toBe("prodamus");
-		expect(res.subscriptionId).toBe("sub_prod");
+		expect(res.orderId).toBe("ord_prod");
+		expect(res.paidAmount).toBe(500);
 	});
 
 	it("verifies Mock HMAC-SHA256 X-Signature and rejects unsigned", async () => {
-		const rawBody = JSON.stringify({ subscriptionId: "sub_mock" });
+		const rawBody = JSON.stringify({ orderId: "ord_mock" });
 		const unsigned = new Request("http://localhost/webhook/payment", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
@@ -167,15 +182,18 @@ describe("Webhook Verification Security", () => {
 			body: rawBody,
 		});
 		const res = await verifyAndParsePaymentWebhook(signed, BASE_CONFIG);
-		expect(res.subscriptionId).toBe("sub_mock");
+		expect(res.orderId).toBe("ord_mock");
 	});
 });
 
 describe("Payment & Telegram Adapter Contracts", () => {
-	it("TelegramNativePaymentAdapter does NOT multiply XTR (Stars) by 100", async () => {
+	it("TelegramNativePaymentAdapter uses Money minor units (XTR = 1:1, no * 100)", async () => {
 		const origFetch = globalThis.fetch;
 		let sentBody: any = null;
-		globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+		globalThis.fetch = (async (
+			_url: string | URL | Request,
+			init?: RequestInit,
+		) => {
 			sentBody = JSON.parse(String(init?.body));
 			return new Response(
 				JSON.stringify({ ok: true, result: "https://t.me/invoice/abc" }),
@@ -187,9 +205,8 @@ describe("Payment & Telegram Adapter Contracts", () => {
 				productName: "My Club",
 			});
 			await adapter.paymentProvider({
-				subscriptionId: "sub_stars",
-				amount: 250,
-				currency: "XTR",
+				orderId: "ord_stars",
+				money: { amount: 250, currency: "XTR" },
 			});
 			expect(sentBody.prices[0].amount).toBe(250);
 			expect(sentBody.provider_token).toBe("");
@@ -204,9 +221,8 @@ describe("Payment & Telegram Adapter Contracts", () => {
 			productName: "Club",
 		});
 		const { paymentUrl } = await adapter.paymentProvider({
-			subscriptionId: "sub_1",
-			amount: 100,
-			currency: "RUB",
+			orderId: "ord_1",
+			money: { amount: 100, currency: "RUB" },
 		});
 		expect(paymentUrl).not.toContain("object%20Object");
 		expect(paymentUrl).toContain("products%5B0%5D%5Bname%5D=Club");
@@ -216,7 +232,10 @@ describe("Payment & Telegram Adapter Contracts", () => {
 	it("RealTelegramAdapter.revokeTelegramAccess kicks (ban + unban only_if_banned)", async () => {
 		const origFetch = globalThis.fetch;
 		const calls: Array<{ url: string; body: any }> = [];
-		globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+		globalThis.fetch = (async (
+			url: string | URL | Request,
+			init?: RequestInit,
+		) => {
 			calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
 			return new Response(JSON.stringify({ ok: true }));
 		}) as unknown as typeof fetch;

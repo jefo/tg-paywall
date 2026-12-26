@@ -20,7 +20,7 @@ export const handler = async (req: Request) => {
 		const verified = await verifyAndParsePaymentWebhook(req, config);
 
 		const result = await confirmPaymentCommand({
-			subscriptionId: verified.subscriptionId,
+			orderId: verified.orderId,
 			externalPaymentId: verified.externalPaymentId,
 			paidAmount: verified.paidAmount,
 			paidCurrency: verified.paidCurrency,
@@ -28,7 +28,7 @@ export const handler = async (req: Request) => {
 
 		return Response.json({
 			ok: true,
-			alreadyActive: Boolean(result.alreadyActive),
+			alreadyPaid: Boolean(result.alreadyPaid),
 		});
 	} catch (e: unknown) {
 		const status = e instanceof WebhookVerificationError ? 401 : 400;

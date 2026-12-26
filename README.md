@@ -60,17 +60,17 @@ See [docs/CLIENT_HANDOVER.md](docs/CLIENT_HANDOVER.md) for the complete freelanc
 Hexagonal Architecture (Ports & Adapters), DDD, and CQRS on vendored `@sotajs/core`:
 
 ```text
-domain/                 # Aggregates: Plan, Subscription, AccessGrant
+domain/                 # Money VO, Plan (multi-resource), PaymentOrder (Billing), Membership (Access FSM)
 application/
-  commands/             # createPlan, subscribeUser, confirmPayment, revokeAccess, revokeExpired
-  queries/              # listPlans, findSubscription, checkAccess, getFormattedMessage
-  features/             # DI port definitions
+  commands/             # createPlan, createOrder, confirmPayment, grantManualAccess, revokeMembership, revokeExpiredMemberships
+  queries/              # listPlans, findActiveMembership, listActiveMemberships, findExpiringMemberships, checkAccess, getFormattedMessage
+  features/             # DI port definitions (PlanManagement, Billing, Membership, Payment, Telegram, Logging, Messaging)
 infrastructure/
-  adapters/             # SQLite, PostgreSQL, grammY, Telegram API, Payment Providers
+  adapters/             # SQLite (Plan/Order/Membership/Template), grammY, Telegram API, Payment Providers
   webhook-verifier.ts   # Strict HMAC/MD5/API webhook verification
 config.ts               # Centralized env/white-label config
 paywall.composition.ts  # Composition root (DI wiring)
-index.ts                # Main entrypoint (bot + webhook server + expiration worker)
+index.ts                # Main entrypoint (bot + webhook server + expiration/reminder worker)
 payment-handler.ts      # Serverless payment webhook entrypoint
 handler.ts              # Serverless Telegram webhook entrypoint
 ```

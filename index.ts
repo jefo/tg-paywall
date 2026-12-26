@@ -2,12 +2,13 @@
  * TG Paywall: Main Entry Point
  *
  * - If BOT_TOKEN is set: starts the real grammY bot, verified payment webhook server,
- *   and periodic expired-subscription revocation worker.
+ *   and periodic expired-membership revocation + pre-expiration reminder worker.
  * - Otherwise: runs a local console simulation.
  */
 
 import "./paywall.composition";
 import { InlineKeyboard } from "grammy";
+import type { FeaturePorts } from "@sotajs/core";
 import { getConfig } from "./config";
 import { TelegramPaywallBot } from "./infrastructure/adapters/telegram-bot";
 import { createGrammyBot } from "./infrastructure/adapters/grammy-bot";
@@ -15,14 +16,13 @@ import {
 	WebhookVerificationError,
 	verifyAndParsePaymentWebhook,
 } from "./infrastructure/webhook-verifier";
-import type { FeaturePorts } from "@sotajs/core";
 import { TelegramFeature } from "./application/features/telegram.feature";
 import { core } from "./paywall.composition";
 import {
 	confirmPaymentCommand,
 	getFormattedMessageQuery,
-	revokeExpiredSubscriptionsCommand,
-	findExpiringSubscriptionsQuery,
+	revokeExpiredMembershipsCommand,
+	findExpiringMembershipsQuery,
 } from "./application";
 
 async function run() {
@@ -32,7 +32,6 @@ async function run() {
 		console.log(`🚀 Starting ${config.appName} (grammY)...`);
 		const bot = createGrammyBot(config.botToken, config.adminId);
 
-		// Payment webhook + health HTTP server
 		const server = Bun.serve({
 			port: config.webhookPort,
 			async fetch(req) {
@@ -46,32 +45,38 @@ async function run() {
 					try {
 						const verified = await verifyAndParsePaymentWebhook(req, config);
 						const result = await confirmPaymentCommand({
-							subscriptionId: verified.subscriptionId,
+							orderId: verified.orderId,
 							externalPaymentId: verified.externalPaymentId,
 							paidAmount: verified.paidAmount,
 							paidCurrency: verified.paidCurrency,
 						});
 
-						if (result.success && !result.alreadyActive && result.inviteLink) {
+						if (
+							result.success &&
+							!result.alreadyPaid &&
+							result.inviteLinks.length > 0
+						) {
 							const message = await getFormattedMessageQuery(
 								"payment_confirmed",
-								{
-									expiresAt:
-										result.expiresAt?.toLocaleDateString() || "unknown",
-								},
+								{ expiresAt: result.validUntil.toLocaleDateString() },
 							);
+							const keyboard = new InlineKeyboard();
+							result.inviteLinks.forEach((item, idx) => {
+								const label =
+									result.inviteLinks.length === 1
+										? "➡ Request Channel Access"
+										: `➡ Request Access #${idx + 1}`;
+								keyboard.url(label, item.inviteLink).row();
+							});
 							await bot.api.sendMessage(result.userId, message, {
 								parse_mode: "HTML",
-								reply_markup: new InlineKeyboard().url(
-									"➡ Request Channel Access",
-									result.inviteLink,
-								),
+								reply_markup: keyboard,
 							});
 						}
 
 						return Response.json({
 							ok: true,
-							alreadyActive: Boolean(result.alreadyActive),
+							alreadyPaid: Boolean(result.alreadyPaid),
 						});
 					} catch (e: unknown) {
 						const status = e instanceof WebhookVerificationError ? 401 : 400;
@@ -91,7 +96,7 @@ async function run() {
 		const remindedKeys = new Set<string>();
 		const runExpirationCheck = async () => {
 			try {
-				const stats = await revokeExpiredSubscriptionsCommand();
+				const stats = await revokeExpiredMembershipsCommand();
 				if (stats.processedCount > 0) {
 					console.log(
 						`[EXPIRATION] Processed ${stats.processedCount}, revoked ${stats.revokedCount}`,
@@ -114,11 +119,9 @@ async function run() {
 					}
 				}
 
-				const reminders = await findExpiringSubscriptionsQuery({
-					withinDays: 3,
-				});
+				const reminders = await findExpiringMembershipsQuery({ withinDays: 3 });
 				for (const reminder of reminders) {
-					const key = `${reminder.subscriptionId}:${reminder.daysLeft}`;
+					const key = `${reminder.membershipId}:${reminder.daysLeft}`;
 					if (remindedKeys.has(key)) continue;
 					try {
 						await bot.api.sendMessage(reminder.userId, reminder.message, {
@@ -164,7 +167,6 @@ async function run() {
 }
 
 async function runSimulation() {
-	// Use a safe in-process Telegram stub during local simulation so no external API calls are made.
 	core.bind({
 		telegram: {
 			async grantTelegramAccess(input: { userId: string; resourceId: string }) {
@@ -173,7 +175,9 @@ async function runSimulation() {
 				};
 			},
 			async revokeTelegramAccess(input: { userId: string; resourceId: string }) {
-				console.log(`[SIM] Revoked access for ${input.userId} from ${input.resourceId}`);
+				console.log(
+					`[SIM] Revoked access for ${input.userId} from ${input.resourceId}`,
+				);
 			},
 		} satisfies FeaturePorts<typeof TelegramFeature>,
 	});
@@ -199,11 +203,11 @@ async function runSimulation() {
 	const paymentMsg = await bot.handlePay(subscriberId, 0);
 	console.log(paymentMsg);
 
-	const subIdMatch = paymentMsg.match(/pay\/([0-9a-f-]{36})/i);
-	const subscriptionId = subIdMatch ? subIdMatch[1] : "";
+	const orderIdMatch = paymentMsg.match(/pay\/([0-9a-f-]{36})/i);
+	const orderId = orderIdMatch ? orderIdMatch[1] : "";
 
-	if (subscriptionId) {
-		const webhookResponse = await bot.simulatePaymentWebhook(subscriptionId);
+	if (orderId) {
+		const webhookResponse = await bot.simulatePaymentWebhook(orderId);
 		console.log(`\n📱 Notification to User [${subscriberId}]:`);
 		console.log(webhookResponse.message);
 	}

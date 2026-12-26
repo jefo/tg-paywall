@@ -1,3 +1,4 @@
+export * from "./money.value-object";
 export * from "./plan.aggregate";
-export * from "./subscription.aggregate";
-export * from "./access-grant.aggregate";
+export * from "./payment-order.aggregate";
+export * from "./membership.aggregate";

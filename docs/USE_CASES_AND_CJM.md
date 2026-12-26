@@ -57,7 +57,7 @@ A practical map of the three Customer Journeys in a Telegram paywall bot and an 
 | Telegram Stars (zero-KYC setup) | Tribute | ✅ | Core |
 | Pre-expiration reminders (T-3d / T-1d) + expired DM | All | ✅ | **P1** (done) |
 | Manual grant / extend subscription (`/admin`) | Paywall / BotHelp | ✅ | **P1** (done) |
-| Multi-channel bundles (1 plan → N chats) | Tribute / LaunchPass | 📋 | **P2** |
+| Multi-channel bundles (1 plan → N chats) | Tribute / LaunchPass | ✅ | Core (`Plan.resources[]`) |
 | Promo codes & discounts | Memberful / Salebot | 📋 | **P2** |
 | Trial periods (field exists in `Plan` schema) | All | 📋 | **P2** |
 | Recurring auto-billing | Tribute / Stripe Billing | 📋 | **P2** |

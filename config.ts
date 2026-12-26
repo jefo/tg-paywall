@@ -10,9 +10,7 @@ export interface AppConfig {
 	webhookPort: number;
 	returnUrl: string;
 	tmaUrl?: string;
-	databaseType: "sqlite" | "postgres";
 	sqlitePath: string;
-	databaseUrl?: string;
 	paymentProvider:
 		| "mock"
 		| "telegram_stars"
@@ -37,9 +35,6 @@ export interface AppConfig {
 }
 
 export function getConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-	const dbTypeRaw = (env.DATABASE_TYPE || "sqlite").toLowerCase();
-	const databaseType = dbTypeRaw === "postgres" ? "postgres" : "sqlite";
-
 	const providerRaw = (env.PAYMENT_PROVIDER || "mock").toLowerCase();
 	const validProviders = [
 		"mock",
@@ -62,9 +57,10 @@ export function getConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 		webhookPort: Number.parseInt(env.BOT_WEBHOOK_PORT || "4000", 10) || 4000,
 		returnUrl: env.PAYMENT_RETURN_URL || "https://t.me/",
 		tmaUrl: env.TMA_URL || undefined,
-		databaseType,
-		sqlitePath: env.SQLITE_PATH || env.DATABASE_URL?.replace(/^file:/, "") || "./paywall.sqlite",
-		databaseUrl: env.DATABASE_URL || undefined,
+		sqlitePath:
+			env.SQLITE_PATH ||
+			env.DATABASE_URL?.replace(/^file:/, "") ||
+			"./paywall.sqlite",
 		paymentProvider,
 		defaultCurrency: (env.DEFAULT_CURRENCY || "RUB").toUpperCase(),
 		expirationIntervalMs:

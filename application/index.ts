@@ -1,28 +1,25 @@
 export * from "./commands/create-plan.command";
-export * from "./commands/subscribe-user.command";
+export * from "./commands/create-order.command";
 export * from "./commands/confirm-payment.command";
-export * from "./commands/revoke-expired-subscriptions.command";
-export * from "./commands/revoke-access.command";
 export * from "./commands/grant-manual-access.command";
+export * from "./commands/revoke-membership.command";
+export * from "./commands/revoke-expired-memberships.command";
 export * from "./commands/update-template.command";
 export * from "./commands/reset-template.command";
 
 export * from "./queries/list-plans.query";
-export * from "./queries/find-subscription-by-user-id.query";
-export * from "./queries/list-active-subscriptions.query";
-export * from "./queries/find-expiring-subscriptions.query";
+export * from "./queries/find-active-membership-by-user-id.query";
+export * from "./queries/list-active-memberships.query";
+export * from "./queries/find-expiring-memberships.query";
 export * from "./queries/check-access.query";
 export * from "./queries/get-formatted-message.query";
 
-// Features are the public contracts of the application layer.
 export * from "./features/plan-management.feature";
-export * from "./features/subscription.feature";
+export * from "./features/billing.feature";
+export * from "./features/membership.feature";
 export * from "./features/payment.feature";
 export * from "./features/telegram.feature";
 export * from "./features/logging.feature";
 export * from "./features/messaging.feature";
-export * from "./features/deployment.feature";
 
-// DTO types only; port tokens live inside features.
 export * from "./paywall.dto";
-export * from "./deployment.dto";

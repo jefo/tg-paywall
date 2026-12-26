@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { Subscription, AccessGrant, Plan } from "../../domain";
+import { Membership, Plan } from "../../domain";
 import { PlanManagementFeature } from "../features/plan-management.feature";
-import { SubscriptionFeature } from "../features/subscription.feature";
+import { MembershipFeature } from "../features/membership.feature";
 import { TelegramFeature } from "../features/telegram.feature";
 import { LoggingFeature } from "../features/logging.feature";
 
@@ -14,7 +14,8 @@ const GrantManualAccessInputSchema = z.object({
 type GrantManualAccessInput = z.infer<typeof GrantManualAccessInputSchema>;
 
 /**
- * Command: Manually grant free/VIP access or extend an existing active subscription.
+ * Command: Grant free/VIP access or extend an existing membership directly,
+ * without creating any fake PaymentOrder.
  */
 export const grantManualAccessCommand = async (
 	input: GrantManualAccessInput,
@@ -24,12 +25,10 @@ export const grantManualAccessCommand = async (
 
 	const { findPlanById } = PlanManagementFeature.use();
 	const {
-		findSubscriptionsByUserId,
-		saveSubscription,
-		updateSubscription,
-		findAccessGrantBySubscriptionId,
-		saveAccessGrant,
-	} = SubscriptionFeature.use();
+		findMembershipByUserAndPlan,
+		saveMembership,
+		updateMembership,
+	} = MembershipFeature.use();
 	const { grantTelegramAccess } = TelegramFeature.use();
 	const { logger } = LoggingFeature.use();
 
@@ -38,108 +37,78 @@ export const grantManualAccessCommand = async (
 	const plan = Plan.create(planData);
 	const days = durationDays ?? plan.props.durationDays;
 
-	const existingSubs = await findSubscriptionsByUserId({ userId });
-	const activeForPlan = existingSubs.find(
-		(s) => s.planId === plan.id && s.status === "active",
-	);
+	const existingData = await findMembershipByUserAndPlan({ userId, planId });
 
-	if (activeForPlan) {
-		const baseTime =
-			activeForPlan.expiresAt && activeForPlan.expiresAt.getTime() > Date.now()
-				? activeForPlan.expiresAt.getTime()
-				: Date.now();
-		const newExpiresAt = new Date(baseTime + days * 24 * 60 * 60 * 1000);
-		const updatedSub = {
-			...activeForPlan,
-			expiresAt: newExpiresAt,
-			updatedAt: new Date(),
-		};
-		await updateSubscription({ subscription: updatedSub });
+	if (existingData) {
+		const membership = Membership.create(existingData);
+		const wasActive = membership.props.status === "active";
+		membership.actions.extend(days, plan.props.resources);
 
-		const existingGrant = await findAccessGrantBySubscriptionId({
-			subscriptionId: activeForPlan.id,
-		});
-		let inviteLink: string | undefined;
-		if (!existingGrant) {
-			const res = await grantTelegramAccess({
-				userId,
-				resourceId: plan.props.channelId,
-			});
-			inviteLink = res.inviteLink;
-			const grant = AccessGrant.create({
-				id: crypto.randomUUID(),
-				userId,
-				resourceId: plan.props.channelId,
-				resourceType: "telegram_channel",
-				status: "active",
-				subscriptionId: activeForPlan.id,
-				createdAt: new Date(),
-				updatedAt: new Date(),
-			});
-			await saveAccessGrant({ accessGrant: grant.props });
+		const inviteLinks: Array<{ resourceId: string; inviteLink: string }> = [];
+		if (!wasActive || !membership.props.inviteIssued) {
+			for (const resource of membership.props.resources) {
+				const { inviteLink } = await grantTelegramAccess({
+					userId,
+					resourceId: resource.id,
+				});
+				inviteLinks.push({ resourceId: resource.id, inviteLink });
+			}
+			membership.actions.markInviteIssued();
 		}
+
+		await updateMembership({ membership: membership.props });
 
 		await logger({
 			level: "info",
-			message: `Extended subscription ${activeForPlan.id} for user ${userId} by ${days} days.`,
-			context: { userId, planId, expiresAt: newExpiresAt.toISOString() },
+			message: `Extended membership ${membership.id} for user ${userId} by ${days} days.`,
+			context: { userId, planId, validUntil: membership.props.validUntil.toISOString() },
 		});
 
 		return {
 			success: true,
-			extended: true,
-			subscriptionId: activeForPlan.id,
-			expiresAt: newExpiresAt,
-			inviteLink,
+			extended: wasActive,
+			membershipId: membership.id,
+			validUntil: membership.props.validUntil,
+			inviteLinks,
 		};
 	}
 
-	const { inviteLink } = await grantTelegramAccess({
-		userId,
-		resourceId: plan.props.channelId,
-	});
+	const inviteLinks: Array<{ resourceId: string; inviteLink: string }> = [];
+	for (const resource of plan.props.resources) {
+		const { inviteLink } = await grantTelegramAccess({
+			userId,
+			resourceId: resource.id,
+		});
+		inviteLinks.push({ resourceId: resource.id, inviteLink });
+	}
 
-	const subscription = Subscription.create({
+	const now = new Date();
+	const membership = Membership.create({
 		id: crypto.randomUUID(),
 		userId,
 		planId: plan.id,
-		status: "pending",
-		price: Math.max(0.01, plan.props.price),
-		currency: plan.props.currency,
-		createdAt: new Date(),
-		updatedAt: new Date(),
-	});
-	subscription.actions.activate(days);
-	await saveSubscription({ subscription: subscription.props });
-
-	const accessGrant = AccessGrant.create({
-		id: crypto.randomUUID(),
-		userId,
-		resourceId: plan.props.channelId,
-		resourceType: "telegram_channel",
+		resources: plan.props.resources,
 		status: "active",
-		subscriptionId: subscription.id,
-		createdAt: new Date(),
-		updatedAt: new Date(),
+		validUntil: now,
+		inviteIssued: false,
+		createdAt: now,
+		updatedAt: now,
 	});
-	await saveAccessGrant({ accessGrant: accessGrant.props });
+	membership.actions.extend(days, plan.props.resources, now);
+	membership.actions.markInviteIssued(now);
+	await saveMembership({ membership: membership.props });
 
 	await logger({
 		level: "info",
-		message: `Manually granted access to user ${userId} for ${days} days.`,
-		context: {
-			userId,
-			planId,
-			subscriptionId: subscription.id,
-			channelId: plan.props.channelId,
-		},
+		message: `Manually granted membership ${membership.id} to user ${userId} for ${days} days.`,
+		context: { userId, planId, resources: plan.props.resources.map((r) => r.id) },
 	});
 
 	return {
 		success: true,
 		extended: false,
-		subscriptionId: subscription.id,
-		expiresAt: subscription.props.expiresAt!,
-		inviteLink,
+		membershipId: membership.id,
+		validUntil: membership.props.validUntil,
+		inviteLinks,
 	};
 };

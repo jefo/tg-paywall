@@ -1,18 +1,20 @@
 import { Bot, Context, InlineKeyboard, session, SessionFlavor } from "grammy";
+import { formatMoney } from "../../domain";
 import {
 	createPlanCommand,
-	subscribeUserCommand,
+	createOrderCommand,
 	confirmPaymentCommand,
-	revokeAccessCommand,
+	revokeMembershipCommand,
 	grantManualAccessCommand,
 	listPlansQuery,
-	findSubscriptionByUserIdQuery,
-	listActiveSubscriptionsQuery,
+	findActiveMembershipByUserIdQuery,
+	listActiveMembershipsQuery,
 	checkAccessQuery,
 	getFormattedMessageQuery,
 	updateTemplateCommand,
 	resetTemplateCommand,
 	PlanManagementFeature,
+	type TemplateKey,
 } from "../../application";
 import { getConfig } from "../../config";
 
@@ -31,7 +33,7 @@ interface SessionData {
 		duration: number;
 		channelId: string;
 	}>;
-	editingTemplateKey?: string;
+	editingTemplateKey?: TemplateKey;
 	grantTargetUserId?: string;
 }
 
@@ -65,13 +67,13 @@ export function createGrammyBot(token: string, adminId: number) {
 
 			if (plan) {
 				const keyboard = new InlineKeyboard().text(
-					`💳 Pay ${plan.price} ${plan.currency}`,
+					`💳 Pay ${formatMoney(plan.price)}`,
 					`pay_${plan.id}`,
 				);
 				return ctx.reply(
 					`<b>${plan.name}</b>\n\n` +
 						`⏳ Duration: ${plan.durationDays} days\n` +
-						`💰 Price: ${plan.price} ${plan.currency}\n\n` +
+						`💰 Price: ${formatMoney(plan.price)}\n\n` +
 						`Click below to subscribe:`,
 					{ reply_markup: keyboard, parse_mode: "HTML" },
 				);
@@ -107,13 +109,13 @@ export function createGrammyBot(token: string, adminId: number) {
 
 		for (const plan of plans) {
 			const keyboard = new InlineKeyboard().text(
-				`💳 Pay ${plan.price} ${plan.currency}`,
+				`💳 Pay ${formatMoney(plan.price)}`,
 				`pay_${plan.id}`,
 			);
 			await ctx.reply(
 				`<b>${plan.name}</b>\n` +
 					`⏳ Duration: ${plan.durationDays} days\n` +
-					`💰 Price: ${plan.price} ${plan.currency}`,
+					`💰 Price: ${formatMoney(plan.price)}`,
 				{ reply_markup: keyboard, parse_mode: "HTML" },
 			);
 		}
@@ -129,7 +131,7 @@ export function createGrammyBot(token: string, adminId: number) {
 		const userId = String(ctx.from.id);
 
 		try {
-			const { paymentUrl } = await subscribeUserCommand({ userId, planId });
+			const { paymentUrl } = await createOrderCommand({ userId, planId });
 			const keyboard = new InlineKeyboard().url(
 				"🔗 Proceed to Payment",
 				paymentUrl,
@@ -155,22 +157,31 @@ export function createGrammyBot(token: string, adminId: number) {
 
 	bot.on("message:successful_payment", async (ctx) => {
 		const payment = ctx.message.successful_payment;
-		const subscriptionId = payment.invoice_payload;
+		const orderId = payment.invoice_payload;
 		try {
 			const result = await confirmPaymentCommand({
-				subscriptionId,
+				orderId,
 				externalPaymentId: payment.telegram_payment_charge_id,
 			});
-			if (result.success && !result.alreadyActive && result.inviteLink) {
+			if (
+				result.success &&
+				!result.alreadyPaid &&
+				result.inviteLinks.length > 0
+			) {
 				const message = await getFormattedMessageQuery("payment_confirmed", {
-					expiresAt: result.expiresAt?.toLocaleDateString() || "unknown",
+					expiresAt: result.validUntil.toLocaleDateString(),
+				});
+				const keyboard = new InlineKeyboard();
+				result.inviteLinks.forEach((item, idx) => {
+					const label =
+						result.inviteLinks.length === 1
+							? "➡ Request Channel Access"
+							: `➡ Request Access #${idx + 1}`;
+					keyboard.url(label, item.inviteLink).row();
 				});
 				await ctx.reply(message, {
 					parse_mode: "HTML",
-					reply_markup: new InlineKeyboard().url(
-						"➡ Request Channel Access",
-						result.inviteLink,
-					),
+					reply_markup: keyboard,
 				});
 			}
 		} catch (e: unknown) {
@@ -187,19 +198,9 @@ export function createGrammyBot(token: string, adminId: number) {
 		try {
 			if (await checkAccessQuery({ userId, resourceId })) {
 				await ctx.approveChatJoinRequest(ctx.from.id);
-				const status = await findSubscriptionByUserIdQuery({ userId });
-				const durationDays =
-					status?.subscription?.expiresAt
-						? Math.max(
-								1,
-								Math.ceil(
-									(status.subscription.expiresAt.getTime() - Date.now()) /
-										(1000 * 60 * 60 * 24),
-								),
-							)
-						: 30;
+				const active = await findActiveMembershipByUserIdQuery({ userId });
 				const message = await getFormattedMessageQuery("join_success", {
-					durationDays,
+					durationDays: active?.daysRemaining ?? 30,
 				});
 				await bot.api.sendMessage(userId, message, { parse_mode: "HTML" });
 			} else {
@@ -216,13 +217,9 @@ export function createGrammyBot(token: string, adminId: number) {
 	// --- My Subscription ---
 	bot.callbackQuery("my_sub", async (ctx) => {
 		const userId = String(ctx.from.id);
-		const status = await findSubscriptionByUserIdQuery({ userId });
+		const active = await findActiveMembershipByUserIdQuery({ userId });
 
-		if (
-			!status ||
-			!status.subscription ||
-			status.subscription.status !== "active"
-		) {
+		if (!active) {
 			await ctx.answerCallbackQuery();
 			return ctx.editMessageText(
 				"📅 <b>Your Subscription</b>\n\nStatus: ❌ Inactive",
@@ -236,11 +233,10 @@ export function createGrammyBot(token: string, adminId: number) {
 			);
 		}
 
-		const sub = status.subscription;
 		await ctx.editMessageText(
 			`📅 <b>Your Subscription</b>\n\n` +
 				`Status: ✅ Active\n` +
-				`⏳ Expires: ${sub.expiresAt?.toLocaleDateString()}`,
+				`⏳ Expires: ${active.membership.validUntil.toLocaleDateString()} (${active.daysRemaining}d left)`,
 			{ parse_mode: "HTML" },
 		);
 		await ctx.answerCallbackQuery();
@@ -311,19 +307,22 @@ export function createGrammyBot(token: string, adminId: number) {
 			ctx.session.grantTargetUserId = undefined;
 			const actionLabel = res.extended ? "extended" : "granted";
 			await ctx.reply(
-				`✅ Access ${actionLabel} for user <code>${targetUserId}</code> until ${res.expiresAt.toLocaleDateString()}.`,
+				`✅ Access ${actionLabel} for user <code>${targetUserId}</code> until ${res.validUntil.toLocaleDateString()}.`,
 				{ parse_mode: "HTML" },
 			);
-			if (res.inviteLink) {
+			if (res.inviteLinks.length > 0) {
+				const keyboard = new InlineKeyboard();
+				res.inviteLinks.forEach((item, idx) => {
+					const label =
+						res.inviteLinks.length === 1
+							? "➡ Request Channel Access"
+							: `➡ Request Access #${idx + 1}`;
+					keyboard.url(label, item.inviteLink).row();
+				});
 				await bot.api.sendMessage(
 					targetUserId,
-					`🎁 You have been granted access until ${res.expiresAt.toLocaleDateString()}.`,
-					{
-						reply_markup: new InlineKeyboard().url(
-							"➡ Request Channel Access",
-							res.inviteLink,
-						),
-					},
+					`🎁 You have been granted access until ${res.validUntil.toLocaleDateString()}.`,
+					{ reply_markup: keyboard },
 				);
 			}
 			await ctx.answerCallbackQuery();
@@ -361,18 +360,11 @@ export function createGrammyBot(token: string, adminId: number) {
 		if (!data.startsWith("edit_tpl_")) return next();
 		if (ctx.from?.id !== adminId) return;
 
-		const key = data.replace("edit_tpl_", "");
+		const key = data.replace("edit_tpl_", "") as TemplateKey;
 		ctx.session.editingTemplateKey = key;
 		ctx.session.step = "awaiting_template_content";
 
-		const currentText = await getFormattedMessageQuery(
-			key as
-				| "payment_confirmed"
-				| "join_success"
-				| "join_declined"
-				| "expiring_soon"
-				| "subscription_expired",
-		);
+		const currentText = await getFormattedMessageQuery(key);
 		const keyboard = new InlineKeyboard()
 			.text("🔄 Reset to Default", `reset_tpl_${key}`)
 			.text("❌ Cancel", "admin_tpl_menu");
@@ -412,7 +404,7 @@ export function createGrammyBot(token: string, adminId: number) {
 		let message = "📋 <b>Plans:</b>\n\n";
 		for (const p of plans) {
 			const deepLink = `https://t.me/${botInfo.username}?start=${p.id}`;
-			message += `• <b>${p.name}</b>\n💰 ${p.price} ${p.currency} | ⏳ ${p.durationDays}d\n🔗 <code>${deepLink}</code>\n\n`;
+			message += `• <b>${p.name}</b>\n💰 ${formatMoney(p.price)} | ⏳ ${p.durationDays}d | 📢 ${p.resources.length} resource(s)\n🔗 <code>${deepLink}</code>\n\n`;
 		}
 		await ctx.reply(message, { parse_mode: "HTML" });
 		await ctx.answerCallbackQuery();
@@ -420,22 +412,22 @@ export function createGrammyBot(token: string, adminId: number) {
 
 	bot.callbackQuery("admin_list_subscribers", async (ctx) => {
 		if (ctx.from?.id !== adminId) return;
-		const subs = await listActiveSubscriptionsQuery();
-		if (subs.length === 0) {
+		const memberships = await listActiveMembershipsQuery();
+		if (memberships.length === 0) {
 			await ctx.answerCallbackQuery();
 			return ctx.reply("No active subscribers yet.");
 		}
 
-		await ctx.reply(`👥 <b>Active subscribers (${subs.length}):</b>`, {
+		await ctx.reply(`👥 <b>Active subscribers (${memberships.length}):</b>`, {
 			parse_mode: "HTML",
 		});
-		for (const sub of subs) {
+		for (const m of memberships) {
 			const keyboard = new InlineKeyboard().text(
 				"❌ Revoke Access",
-				`admin_revoke_${sub.userId}_${sub.id}`,
+				`admin_revoke_${m.id}`,
 			);
 			await ctx.reply(
-				`👤 User ID: ${sub.userId}\n💳 Plan ID: ${sub.planId}\n⏳ Expires: ${sub.expiresAt?.toLocaleDateString()}`,
+				`👤 User ID: ${m.userId}\n💳 Plan ID: ${m.planId}\n⏳ Expires: ${m.validUntil.toLocaleDateString()}`,
 				{ reply_markup: keyboard, parse_mode: "HTML" },
 			);
 		}
@@ -446,10 +438,13 @@ export function createGrammyBot(token: string, adminId: number) {
 		const data = ctx.callbackQuery.data;
 		if (!data.startsWith("admin_revoke_")) return next();
 		if (ctx.from?.id !== adminId) return;
-		const [, , userId, subscriptionId] = data.split("_");
+		const membershipId = data.replace("admin_revoke_", "");
 		try {
-			await revokeAccessCommand({ userId, subscriptionId });
-			await ctx.reply(`✅ Access revoked for user ${userId}.`);
+			const res = await revokeMembershipCommand({
+				membershipId,
+				reason: "manual",
+			});
+			await ctx.reply(`✅ Access revoked for user ${res.userId}.`);
 			await ctx.answerCallbackQuery();
 		} catch (e: unknown) {
 			const message = e instanceof Error ? e.message : String(e);
@@ -474,7 +469,9 @@ export function createGrammyBot(token: string, adminId: number) {
 			ctx.session.grantTargetUserId = targetUserId;
 			const keyboard = new InlineKeyboard();
 			for (const p of plans) {
-				keyboard.text(`${p.name} (${p.durationDays}d)`, `admin_grant_plan_${p.id}`).row();
+				keyboard
+					.text(`${p.name} (${p.durationDays}d)`, `admin_grant_plan_${p.id}`)
+					.row();
 			}
 			await ctx.reply(
 				`Select a plan to grant/extend for user <code>${targetUserId}</code>:`,
@@ -502,8 +499,8 @@ export function createGrammyBot(token: string, adminId: number) {
 				break;
 			case "awaiting_plan_price": {
 				const price = Number.parseFloat(ctx.message.text);
-				if (!Number.isFinite(price) || price <= 0) {
-					return ctx.reply("Please enter a positive number.");
+				if (!Number.isFinite(price) || price < 0) {
+					return ctx.reply("Please enter a non-negative number.");
 				}
 				ctx.session.newPlan.price = price;
 				ctx.session.step = "awaiting_plan_duration";
@@ -518,22 +515,22 @@ export function createGrammyBot(token: string, adminId: number) {
 				ctx.session.newPlan.duration = duration;
 				ctx.session.step = "awaiting_plan_channel";
 				await ctx.reply(
-					"Step 4/4: Enter the private channel/group ID (e.g. -1001234567890):",
+					"Step 4/4: Enter one or more channel/chat IDs (comma-separated, e.g. -100123,-100456):",
 				);
 				break;
 			}
 			case "awaiting_plan_channel": {
-				ctx.session.newPlan.channelId = ctx.message.text.trim();
+				const resources = ctx.message.text
+					.split(",")
+					.map((id) => id.trim())
+					.filter(Boolean)
+					.map((id) => ({ id, type: "telegram_channel" as const }));
 				const result = await createPlanCommand({
 					name: ctx.session.newPlan.name!,
 					price: ctx.session.newPlan.price!,
 					currency: config.defaultCurrency,
 					durationDays: ctx.session.newPlan.duration!,
-					channelId: ctx.session.newPlan.channelId!,
-					group: "standard",
-					accessLevel: "resident",
-					trialDays: 0,
-					isRecurring: false,
+					resources,
 				});
 				const botInfo = await bot.api.getMe();
 				const deepLink = `https://t.me/${botInfo.username}?start=${result.planId}`;

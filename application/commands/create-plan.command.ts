@@ -1,25 +1,25 @@
 import { z } from "zod";
-import { Plan } from "../../domain/plan.aggregate";
+import { Plan, MoneySchema, ResourceRefSchema } from "../../domain";
 import { PlanManagementFeature } from "../features/plan-management.feature";
 import { LoggingFeature } from "../features/logging.feature";
 
-const CreatePlanInputSchema = z.object({
-	name: z.string().min(1),
-	price: z.number().positive(),
-	currency: z.string().length(3),
-	durationDays: z.number().positive(),
-	channelId: z.string().min(1),
-	group: z.string().default("standard"),
-	accessLevel: z.enum(["resident", "legend"]).default("resident"),
-	trialDays: z.number().nonnegative().default(0),
-	isRecurring: z.boolean().default(false),
-});
+const CreatePlanInputSchema = z
+	.object({
+		name: z.string().min(1),
+		price: z.number().nonnegative(),
+		currency: z.string().length(3),
+		durationDays: z.number().int().positive(),
+		channelId: z.string().min(1).optional(),
+		resources: z.array(ResourceRefSchema).min(1).optional(),
+	})
+	.refine((d) => Boolean(d.channelId || (d.resources && d.resources.length > 0)), {
+		message: "Either channelId or resources[] is required",
+	});
 
-type CreatePlanInput = z.infer<typeof CreatePlanInputSchema>;
+type CreatePlanInput = z.input<typeof CreatePlanInputSchema>;
 
 export const createPlanCommand = async (input: CreatePlanInput) => {
 	const data = CreatePlanInputSchema.parse(input);
-
 	const { savePlan, findPlanByName } = PlanManagementFeature.use();
 	const { logger } = LoggingFeature.use();
 
@@ -28,9 +28,16 @@ export const createPlanCommand = async (input: CreatePlanInput) => {
 		throw new Error(`Plan with name "${data.name}" already exists`);
 	}
 
+	const resources =
+		data.resources ??
+		[{ id: data.channelId!, type: "telegram_channel" as const }];
+
 	const plan = Plan.create({
 		id: crypto.randomUUID(),
-		...data,
+		name: data.name,
+		price: MoneySchema.parse({ amount: data.price, currency: data.currency }),
+		durationDays: data.durationDays,
+		resources,
 		createdAt: new Date(),
 		updatedAt: new Date(),
 	});
@@ -40,10 +47,11 @@ export const createPlanCommand = async (input: CreatePlanInput) => {
 	await logger({
 		level: "info",
 		message: `New plan created: ${plan.props.name}`,
-		context: { planId: plan.id, channelId: plan.props.channelId },
+		context: {
+			planId: plan.id,
+			resources: plan.props.resources.map((r) => r.id),
+		},
 	});
 
-	return {
-		planId: plan.id,
-	};
+	return { planId: plan.id };
 };

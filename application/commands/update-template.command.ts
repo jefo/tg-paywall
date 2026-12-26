@@ -1,8 +1,11 @@
 import { z } from "zod";
 import { MessagingFeature } from "../features/messaging.feature";
+import { DEFAULT_TEMPLATES, type TemplateKey } from "../queries/get-formatted-message.query";
+
+const VALID_KEYS = Object.keys(DEFAULT_TEMPLATES) as [TemplateKey, ...TemplateKey[]];
 
 const UpdateTemplateInputSchema = z.object({
-	key: z.string(),
+	key: z.enum(VALID_KEYS),
 	content: z.string().min(1),
 });
 

@@ -1,40 +1,51 @@
 import { z } from "zod";
-import { createAggregate } from '@sotajs/core';
+import { createAggregate } from "@sotajs/core";
+import { MoneySchema, type Money } from "./money.value-object";
 
-/**
- * Aggregate: Тарифный план (Plan)
- */
+export const ResourceRefSchema = z.object({
+	id: z.string().min(1),
+	type: z.enum(["telegram_channel", "telegram_chat"]).default("telegram_channel"),
+});
 
-const PlanSchema = z.object({
+export type ResourceRef = z.infer<typeof ResourceRefSchema>;
+
+export const PlanSchema = z.object({
 	id: z.string().uuid(),
 	name: z.string().min(1),
-  group: z.string().default("standard"), // Напр. "career_accelerator"
-  accessLevel: z.enum(["resident", "legend"]).default("resident"),
-	price: z.number().nonnegative(),
-	currency: z.string().length(3),
-	durationDays: z.number().positive(),
-  trialDays: z.number().default(0),
-  isRecurring: z.boolean().default(false),
-	channelId: z.string().min(1),
+	price: MoneySchema,
+	durationDays: z.number().int().positive(),
+	resources: z.array(ResourceRefSchema).min(1),
 	createdAt: z.date(),
 	updatedAt: z.date(),
 });
 
-type PlanProps = z.infer<typeof PlanSchema>;
+export type PlanProps = z.infer<typeof PlanSchema>;
 
 export const Plan = createAggregate({
 	name: "Plan",
 	schema: PlanSchema,
 	invariants: [
 		(props) => {
-			if (props.price < 0) throw new Error("Price cannot be negative");
-			if (props.durationDays <= 0) throw new Error("Duration must be positive");
+			if (props.durationDays <= 0) {
+				throw new Error("Duration must be positive");
+			}
+			if (props.resources.length === 0) {
+				throw new Error("Plan must grant access to at least one resource");
+			}
 		},
 	],
 	actions: {
-		updatePrice: (state, newPrice: number) => {
-			if (newPrice <= 0) throw new Error("New price must be positive");
-			state.price = newPrice;
+		updatePrice: (state, newPrice: Money) => {
+			const parsed = MoneySchema.parse(newPrice);
+			state.price = parsed;
+			state.updatedAt = new Date();
+		},
+		addResource: (state, resource: ResourceRef) => {
+			const parsed = ResourceRefSchema.parse(resource);
+			if (state.resources.some((r) => r.id === parsed.id)) {
+				return;
+			}
+			state.resources.push(parsed);
 			state.updatedAt = new Date();
 		},
 	},

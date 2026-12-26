@@ -1,140 +1,102 @@
+import { formatMoney } from "../../domain";
 import {
-  createPlanCommand,
-  subscribeUserCommand,
-  confirmPaymentCommand,
-  revokeAccessCommand,
-  listPlansQuery,
-  findSubscriptionByUserIdQuery,
+	createPlanCommand,
+	createOrderCommand,
+	confirmPaymentCommand,
+	listPlansQuery,
+	findActiveMembershipByUserIdQuery,
 } from "../../application";
 
 /**
- * Telegram Bot Presentation Adapter (Virtual/Simulated)
- * 
- * В реальном приложении здесь был бы код на grammY, 
- * который делает ровно то же самое: вызывает Use Cases.
+ * Console simulation driver (runs when BOT_TOKEN is not set).
  */
 export class TelegramPaywallBot {
-  constructor(private readonly expertId: string) {}
+	private expertId: string;
 
-  /**
-   * Имитация команды /start
-   */
-  async handleStart(userId: string) {
-    console.log(`\n🤖 Bot [User: ${userId}]: /start`);
-    return `👋 Привет! Я бот доступа к каналу.\n\nВыберите действие:\n📦 Тарифы — посмотреть и оплатить\n📅 Моя подписка — статус и продление`;
-  }
+	constructor(expertId: string) {
+		this.expertId = expertId;
+	}
 
-  /**
-   * Имитация команды /tariffs (📦 Тарифы)
-   */
-  async handleListTariffs() {
-    console.log(`\n🤖 Bot: /tariffs`);
-    const plans = await listPlansQuery();
-    
-    if (plans.length === 0) {
-      return "😔 К сожалению, сейчас нет доступных тарифов.";
-    }
+	async handleStart(userId: string) {
+		console.log(`\n🤖 Bot [User: ${userId}]: /start`);
+		return `👋 Welcome! Choose an action:\n📦 Plans — browse and subscribe\n📅 My Subscription — status & renewal`;
+	}
 
-    let message = "📦 Доступные тарифы:\n\n";
-    plans.forEach((p, i) => {
-      message += `${i + 1}. 🥇 ${p.name}\n`;
-      message += `   ⏳ ${p.durationDays} дней | 💰 ${p.price} ${p.currency}\n`;
-      message += `   📢 Канал: ${p.channelId}\n\n`;
-    });
+	async handleListTariffs() {
+		console.log(`\n🤖 Bot: /tariffs`);
+		const plans = await listPlansQuery();
 
-    return message;
-  }
+		if (plans.length === 0) {
+			return "No plans available yet.";
+		}
 
-  /**
-   * Имитация нажатия на кнопку "Оплатить"
-   */
-  async handlePay(userId: string, planIndex: number) {
-    const plans = await listPlansQuery();
-    const plan = plans[planIndex];
-    
-    if (!plan) return "❌ Тариф не найден.";
+		let message = "📦 Available plans:\n\n";
+		plans.forEach((plan, index) => {
+			message += `${index + 1}. ${plan.name}\n`;
+			message += `   ⏳ ${plan.durationDays}d | 💰 ${formatMoney(plan.price)}\n`;
+			message += `   📢 Resources: ${plan.resources.map((r) => r.id).join(", ")}\n\n`;
+		});
 
-    console.log(`\n🤖 Bot [User: ${userId}]: Нажал "Оплатить" -> ${plan.name}`);
-    
-    const { subscriptionId, paymentUrl } = await subscribeUserCommand({
-      userId,
-      planId: plan.id,
-    });
+		return message;
+	}
 
-    return `🔗 Ваша ссылка на оплату:\n${paymentUrl}\n\n(После оплаты подписка активируется автоматически)`;
-  }
+	async handlePay(userId: string, planIndex: number) {
+		const plans = await listPlansQuery();
+		const plan = plans[planIndex];
+		if (!plan) return "❌ Plan not found.";
 
-  /**
-   * Имитация /mysub (📅 Моя подписка)
-   */
-  async handleMySubscription(userId: string) {
-    console.log(`\n🤖 Bot [User: ${userId}]: /mysub`);
-    const status = await findSubscriptionByUserIdQuery({ userId });
+		console.log(`\n🤖 Bot [User: ${userId}]: Pay -> ${plan.name}`);
 
-    if (!status || !status.subscription || status.subscription.status !== "active") {
-      return "📅 Ваша подписка\n\nСтатус: ❌ Не активна\n\nПолучите доступ к премиум-контенту через /tariffs";
-    }
+		const { paymentUrl } = await createOrderCommand({
+			userId,
+			planId: plan.id,
+		});
 
-    const sub = status.subscription;
-    const daysLeft = sub.expiresAt 
-      ? Math.ceil((sub.expiresAt.getTime() - Date.now()) / (1000 * 60 * 60 * 24))
-      : 0;
+		return `🔗 Payment link:\n${paymentUrl}\n\n(Access is activated automatically after payment)`;
+	}
 
-    return `📅 Ваша подписка\n\nСтатус: ✅ Активна\n🔑 Канал: ${status.accessGrant?.resourceId}\n⏳ Действует до: ${sub.expiresAt?.toLocaleDateString()}\n⏰ Осталось: ${daysLeft} дней`;
-  }
+	async handleMySubscription(userId: string) {
+		console.log(`\n🤖 Bot [User: ${userId}]: /mysub`);
+		const active = await findActiveMembershipByUserIdQuery({ userId });
 
-  /**
-   * Имитация /admin (⚙️ Панель администратора)
-   */
-  async handleAdmin(userId: string) {
-    if (userId !== this.expertId) {
-      return "❌ У вас нет прав доступа к этой команде.";
-    }
+		if (!active) {
+			return `📅 Your Subscription\n\nStatus: ❌ Inactive`;
+		}
 
-    console.log(`\n🤖 Bot [Admin: ${userId}]: /admin`);
-    return `⚙️ Панель администратора\n\n1. ➕ Создать тариф\n2. 👥 Подписчики\n3. 📢 Уведомление`;
-  }
+		return `📅 Your Subscription\n\nStatus: ✅ Active\n🔑 Resources: ${active.membership.resources.map((r) => r.id).join(", ")}\n⏳ Expires: ${active.membership.validUntil.toLocaleDateString()}\n⏰ Days left: ${active.daysRemaining}`;
+	}
 
-  /**
-   * Имитация создания тарифа через админку
-   */
-  async handleAdminCreatePlan(
-    adminId: string, 
-    data: { name: string; price: number; duration: number; channelId: string }
-  ) {
-    if (adminId !== this.expertId) return "❌ Доступ запрещен.";
+	async handleAdminCreatePlan(
+		adminId: string,
+		data: { name: string; price: number; duration: number; channelId: string },
+	) {
+		if (adminId !== this.expertId) return "❌ Access denied.";
 
-    console.log(`\n🤖 Bot [Admin: ${adminId}]: Создание тарифа ${data.name}`);
-    
-    await createPlanCommand({
-      name: data.name,
-      price: data.price,
-      currency: "RUB",
-      durationDays: data.duration,
-      channelId: data.channelId,
-      group: "standard",
-      accessLevel: "resident",
-      trialDays: 0,
-      isRecurring: false,
-    });
+		console.log(`\n🤖 Bot [Admin: ${adminId}]: Create plan ${data.name}`);
 
-    return `✅ Тариф "${data.name}" успешно создан!`;
-  }
+		await createPlanCommand({
+			name: data.name,
+			price: data.price,
+			currency: "RUB",
+			durationDays: data.duration,
+			channelId: data.channelId,
+		});
 
-  /**
-   * Имитация внешнего Webhook-а от платежной системы
-   */
-  async simulatePaymentWebhook(subscriptionId: string) {
-    console.log(`\n🌐 Webhook: Оплата получена для ${subscriptionId}`);
-    
-    const result = await confirmPaymentCommand({
-      subscriptionId,
-      externalPaymentId: `ext_${Math.random().toString(36).substring(7)}`,
-    });
+		return `✅ Plan "${data.name}" created!`;
+	}
 
-    return {
-      userId: "unknown", // В реальности берется из подписки
-      message: `✅ Оплата прошла успешно!\n\n🎉 Ваша подписка активирована.\n🔗 Ссылка для входа: ${result.inviteLink}\n⏰ Действует до: ${result.expiresAt?.toLocaleDateString()}`,
-    };
-  }
+	async simulatePaymentWebhook(orderId: string) {
+		console.log(`\n🌐 Webhook: Payment received for ${orderId}`);
+
+		const result = await confirmPaymentCommand({
+			orderId,
+			externalPaymentId: `ext_${Math.random().toString(36).substring(7)}`,
+		});
+
+		const link = result.inviteLinks[0]?.inviteLink || "";
+		return {
+			userId: result.userId,
+			message: `✅ Payment confirmed!\n\n🎉 Membership active until: ${result.validUntil.toLocaleDateString()}\n🔗 Invite link: ${link}`,
+		};
+	}
 }

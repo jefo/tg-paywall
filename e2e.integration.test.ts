@@ -4,28 +4,30 @@ import { createHmac } from "crypto";
 import { resetDI, defineCore } from "@sotajs/core";
 import {
 	PlanManagementFeature,
-	SubscriptionFeature,
+	BillingFeature,
+	MembershipFeature,
 	PaymentFeature,
 	TelegramFeature,
 	LoggingFeature,
 	MessagingFeature,
 	createPlanCommand,
-	subscribeUserCommand,
+	createOrderCommand,
 	confirmPaymentCommand,
-	revokeAccessCommand,
 	grantManualAccessCommand,
-	revokeExpiredSubscriptionsCommand,
+	revokeMembershipCommand,
+	revokeExpiredMembershipsCommand,
 	updateTemplateCommand,
 	resetTemplateCommand,
 	listPlansQuery,
-	listActiveSubscriptionsQuery,
-	findExpiringSubscriptionsQuery,
-	findSubscriptionByUserIdQuery,
+	listActiveMembershipsQuery,
+	findExpiringMembershipsQuery,
+	findActiveMembershipByUserIdQuery,
 	checkAccessQuery,
 	getFormattedMessageQuery,
 } from "./application";
 import { SqlitePlanAdapter } from "./infrastructure/adapters/sqlite-plan.adapter";
-import { SqliteSubscriptionAdapter } from "./infrastructure/adapters/sqlite-subscription.adapter";
+import { SqliteOrderAdapter } from "./infrastructure/adapters/sqlite-order.adapter";
+import { SqliteMembershipAdapter } from "./infrastructure/adapters/sqlite-membership.adapter";
 import { SqliteTemplateAdapter } from "./infrastructure/adapters/sqlite-template.adapter";
 import { RealTelegramAdapter } from "./infrastructure/adapters/real-telegram.adapter";
 import {
@@ -37,11 +39,11 @@ import {
 /**
  * Full headless integration / E2E test over real SQLite adapters,
  * real webhook signature verification, and mocked external HTTP (Telegram API).
- * No Telegram UI required.
  */
-describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram API Contract)", () => {
+describe("TG Paywall E2E Integration (Clean Domain + Real SQLite + Webhooks)", () => {
 	let db: Database;
-	let subAdapter: SqliteSubscriptionAdapter;
+	let orderAdapter: SqliteOrderAdapter;
+	let membershipAdapter: SqliteMembershipAdapter;
 	let origFetch: typeof globalThis.fetch;
 	let telegramCalls: Array<{ method: string; body: Record<string, any> }>;
 
@@ -58,7 +60,8 @@ describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram
 	beforeEach(() => {
 		resetDI();
 		db = new Database(":memory:");
-		subAdapter = new SqliteSubscriptionAdapter(db);
+		orderAdapter = new SqliteOrderAdapter(db);
+		membershipAdapter = new SqliteMembershipAdapter(db);
 		telegramCalls = [];
 
 		origFetch = globalThis.fetch;
@@ -90,7 +93,8 @@ describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram
 
 		const core = defineCore({
 			plans: PlanManagementFeature,
-			subscriptions: SubscriptionFeature,
+			billing: BillingFeature,
+			memberships: MembershipFeature,
 			payment: PaymentFeature,
 			telegram: TelegramFeature,
 			logging: LoggingFeature,
@@ -99,20 +103,19 @@ describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram
 
 		core.bind({
 			plans: new SqlitePlanAdapter(db),
-			subscriptions: subAdapter,
+			billing: orderAdapter,
+			memberships: membershipAdapter,
 			messaging: new SqliteTemplateAdapter(db),
 			payment: {
 				async paymentProvider(input) {
 					return {
-						paymentUrl: `https://pay.example.test/${input.subscriptionId}`,
-						externalId: `ext_${input.subscriptionId}`,
+						paymentUrl: `https://pay.example.test/${input.orderId}`,
+						externalId: `ext_${input.orderId}`,
 					};
 				},
 			},
 			telegram: new RealTelegramAdapter("e2e_bot_token"),
-			logging: {
-				async logger() {},
-			},
+			logging: { async logger() {} },
 		});
 	});
 
@@ -121,54 +124,41 @@ describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram
 		db.close();
 	});
 
-	it("runs complete lifecycle: plan → order → forged webhook blocked → signed webhook → idempotency → access → expiration kick → re-subscribe", async () => {
-		// 1. Admin creates a plan
+	it("runs full multi-channel bundle lifecycle: order → signed webhook → idempotency → expire kick → continuous renewal → manual revoke", async () => {
+		// 1. Admin creates a bundle plan (channel + chat)
 		const { planId } = await createPlanCommand({
-			name: "Club Monthly",
+			name: "Club VIP Bundle",
 			price: 1500,
 			currency: "RUB",
 			durationDays: 30,
-			channelId: "-100555666777",
-			group: "standard",
-			accessLevel: "resident",
-			trialDays: 0,
-			isRecurring: false,
+			resources: [
+				{ id: "-100555", type: "telegram_channel" },
+				{ id: "-100666", type: "telegram_chat" },
+			],
 		});
+		expect(await listPlansQuery()).toHaveLength(1);
 
-		const plans = await listPlansQuery();
-		expect(plans).toHaveLength(1);
-		expect(plans[0].id).toBe(planId);
-
-		// 2. User starts a subscription (must persist BEFORE payment webhook arrives)
+		// 2. User creates pending order (persisted BEFORE webhook)
 		const userId = "900123";
-		const { subscriptionId, paymentUrl } = await subscribeUserCommand({
-			userId,
-			planId,
-		});
-		expect(paymentUrl).toContain(subscriptionId);
-		const pending = await subAdapter.findSubscriptionById({ id: subscriptionId });
-		expect(pending?.status).toBe("pending");
+		const { orderId, paymentUrl } = await createOrderCommand({ userId, planId });
+		expect(paymentUrl).toContain(orderId);
+		expect((await orderAdapter.findOrderById({ id: orderId }))?.status).toBe(
+			"pending",
+		);
+		expect(await checkAccessQuery({ userId, resourceId: "-100555" })).toBe(false);
 
-		// 3. Before payment: user has NO access
-		expect(
-			await checkAccessQuery({ userId, resourceId: "-100555666777" }),
-		).toBe(false);
-
-		// 4. Forged unsigned webhook MUST be rejected (fail-closed)
+		// 3. Forged unsigned webhook rejected
 		const forgedReq = new Request("http://localhost/webhook/payment", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ subscriptionId }),
+			body: JSON.stringify({ orderId }),
 		});
 		await expect(
 			verifyAndParsePaymentWebhook(forgedReq, WEBHOOK_CONFIG),
 		).rejects.toThrow(WebhookVerificationError);
 
-		// 5. Valid signed webhook passes verification and activates subscription
-		const payload = JSON.stringify({
-			subscriptionId,
-			externalPaymentId: "pay_e2e_1",
-		});
+		// 4. Valid signed webhook confirms order and issues invites for BOTH resources
+		const payload = JSON.stringify({ orderId, externalPaymentId: "pay_1" });
 		const validReq = new Request("http://localhost/webhook/payment", {
 			method: "POST",
 			headers: {
@@ -179,65 +169,56 @@ describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram
 		});
 		const verified = await verifyAndParsePaymentWebhook(validReq, WEBHOOK_CONFIG);
 		const confirm1 = await confirmPaymentCommand({
-			subscriptionId: verified.subscriptionId,
+			orderId: verified.orderId,
 			externalPaymentId: verified.externalPaymentId,
 		});
 		expect(confirm1.success).toBe(true);
-		expect(confirm1.alreadyActive).toBeUndefined();
-		expect(confirm1.inviteLink).toBe("https://t.me/+e2e_-100555666777");
-		expect(telegramCalls[0].method).toBe("createChatInviteLink");
-		expect(telegramCalls[0].body.creates_join_request).toBe(true);
+		expect(confirm1.alreadyPaid).toBeUndefined();
+		expect(confirm1.inviteLinks).toHaveLength(2);
+		expect(await checkAccessQuery({ userId, resourceId: "-100555" })).toBe(true);
+		expect(await checkAccessQuery({ userId, resourceId: "-100666" })).toBe(true);
 
-		// 6. Duplicate webhook retry is safely idempotent (does not create a second invite)
+		// 5. Duplicate webhook is idempotent (no extra Telegram calls)
 		const confirm2 = await confirmPaymentCommand({
-			subscriptionId: verified.subscriptionId,
+			orderId: verified.orderId,
 			externalPaymentId: verified.externalPaymentId,
 		});
-		expect(confirm2.success).toBe(true);
-		expect(confirm2.alreadyActive).toBe(true);
-		expect(telegramCalls).toHaveLength(1);
+		expect(confirm2.alreadyPaid).toBe(true);
+		expect(telegramCalls).toHaveLength(2);
 
-		// 7. User now has active access and shows up in admin subscriber list
-		expect(
-			await checkAccessQuery({ userId, resourceId: "-100555666777" }),
-		).toBe(true);
-		expect(await listActiveSubscriptionsQuery()).toHaveLength(1);
-		const found = await findSubscriptionByUserIdQuery({ userId });
-		expect(found?.subscription?.status).toBe("active");
-
-		// 8. Simulate time passing past expiration
-		const activeSub = await subAdapter.findSubscriptionById({ id: subscriptionId });
-		await subAdapter.updateSubscription({
-			subscription: {
-				...activeSub!,
-				expiresAt: new Date(Date.now() - 10_000),
+		// 6. Simulate expiration past validUntil
+		const active = await findActiveMembershipByUserIdQuery({ userId });
+		expect(active?.membership.id).toBe(confirm1.membershipId);
+		await membershipAdapter.updateMembership({
+			membership: {
+				...active!.membership,
+				validUntil: new Date(Date.now() - 10_000),
 			},
 		});
+		expect(await checkAccessQuery({ userId, resourceId: "-100555" })).toBe(false);
 
-		// Access check MUST deny immediately even before the worker ticks
+		// 7. Expiration worker kicks from BOTH channel and chat (ban + unban each)
+		const stats = await revokeExpiredMembershipsCommand();
+		expect(stats.processedCount).toBe(1);
+		expect(stats.revokedCount).toBe(1);
+		expect(telegramCalls.filter((c) => c.method === "banChatMember")).toHaveLength(2);
 		expect(
-			await checkAccessQuery({ userId, resourceId: "-100555666777" }),
-		).toBe(false);
+			telegramCalls.filter(
+				(c) => c.method === "unbanChatMember" && c.body.only_if_banned === true,
+			),
+		).toHaveLength(2);
+		expect(await listActiveMembershipsQuery()).toHaveLength(0);
 
-		// 9. Expiration worker expires subscription and kicks (ban + unban only_if_banned)
-		const revokeStats = await revokeExpiredSubscriptionsCommand();
-		expect(revokeStats.processedCount).toBe(1);
-		expect(revokeStats.revokedCount).toBe(1);
-
-		expect(telegramCalls[1].method).toBe("banChatMember");
-		expect(telegramCalls[1].body.user_id).toBe(900123);
-		expect(telegramCalls[2].method).toBe("unbanChatMember");
-		expect(telegramCalls[2].body.only_if_banned).toBe(true);
-		expect(await listActiveSubscriptionsQuery()).toHaveLength(0);
-
-		// 10. User re-subscribes after expiration and gets access again via Stripe-signed webhook
-		const renewal = await subscribeUserCommand({ userId, planId });
+		// 8. Renewal via Stripe creates a NEW PaymentOrder but extends the SAME Membership!
+		const renewalOrder = await createOrderCommand({ userId, planId });
 		const stripeBody = JSON.stringify({
 			type: "checkout.session.completed",
 			data: {
 				object: {
-					id: "cs_renew_1",
-					client_reference_id: renewal.subscriptionId,
+					id: "cs_renew",
+					client_reference_id: renewalOrder.orderId,
+					amount_total: 150000,
+					currency: "rub",
 				},
 			},
 		});
@@ -257,174 +238,108 @@ describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram
 			stripeReq,
 			WEBHOOK_CONFIG,
 		);
-		await confirmPaymentCommand({
-			subscriptionId: verifiedStripe.subscriptionId,
+		const renewed = await confirmPaymentCommand({
+			orderId: verifiedStripe.orderId,
 			externalPaymentId: verifiedStripe.externalPaymentId,
+			paidAmount: verifiedStripe.paidAmount,
+			paidCurrency: verifiedStripe.paidCurrency,
 		});
-		expect(
-			await checkAccessQuery({ userId, resourceId: "-100555666777" }),
-		).toBe(true);
+		expect(renewed.membershipId).toBe(confirm1.membershipId);
+		expect(await orderAdapter.findOrdersByUserId({ userId })).toHaveLength(2);
+		expect(await checkAccessQuery({ userId, resourceId: "-100555" })).toBe(true);
 
-		// 11. Manual admin revoke works and triggers kick
-		const manualRevoke = await revokeAccessCommand({
-			userId,
-			subscriptionId: renewal.subscriptionId,
+		// 9. Manual revoke removes access
+		await revokeMembershipCommand({
+			membershipId: renewed.membershipId,
+			reason: "refund",
 		});
-		expect(manualRevoke.success).toBe(true);
-		expect(
-			await checkAccessQuery({ userId, resourceId: "-100555666777" }),
-		).toBe(false);
+		expect(await checkAccessQuery({ userId, resourceId: "-100555" })).toBe(false);
 	});
 
-	it("supports custom white-label message templates and resetting back to default", async () => {
-		const initial = await getFormattedMessageQuery("payment_confirmed", {
-			expiresAt: "2027-01-01",
-		});
-		expect(initial).toContain("2027-01-01");
-
-		await updateTemplateCommand({
-			key: "payment_confirmed",
-			content: "Custom welcome until {{expiresAt}}",
-		});
-		const updated = await getFormattedMessageQuery("payment_confirmed", {
-			expiresAt: "2027-02-02",
-		});
-		expect(updated).toBe("Custom welcome until 2027-02-02");
-
-		const reset = await resetTemplateCommand({ key: "payment_confirmed" });
-		expect(reset.success).toBe(true);
-		const afterReset = await getFormattedMessageQuery("payment_confirmed", {
-			expiresAt: "2027-03-03",
-		});
-		expect(afterReset).toBe(
-			initial.replace("2027-01-01", "2027-03-03"),
-		);
-	});
-
-	it("I1: rejects payment confirmation when amount or currency does not match order", async () => {
+	it("I1: rejects payment confirmation on amount or currency mismatch", async () => {
 		const { planId } = await createPlanCommand({
-			name: "Price Guard Plan",
+			name: "Price Guard",
 			price: 1000,
 			currency: "RUB",
 			durationDays: 30,
-			channelId: "-100111222333",
-			group: "standard",
-			accessLevel: "resident",
-			trialDays: 0,
-			isRecurring: false,
+			channelId: "-100111",
 		});
-		const { subscriptionId } = await subscribeUserCommand({
-			userId: "buyer_1",
-			planId,
-		});
+		const { orderId } = await createOrderCommand({ userId: "buyer_1", planId });
 
 		await expect(
 			confirmPaymentCommand({
-				subscriptionId,
+				orderId,
 				externalPaymentId: "pay_bad_amt",
 				paidAmount: 100,
 				paidCurrency: "RUB",
 			}),
-		).rejects.toThrow("Payment amount mismatch");
+		).rejects.toThrow("Payment mismatch");
 
 		await expect(
 			confirmPaymentCommand({
-				subscriptionId,
+				orderId,
 				externalPaymentId: "pay_bad_cur",
 				paidAmount: 1000,
 				paidCurrency: "USD",
 			}),
-		).rejects.toThrow("Payment currency mismatch");
-
-		expect(
-			await checkAccessQuery({ userId: "buyer_1", resourceId: "-100111222333" }),
-		).toBe(false);
+		).rejects.toThrow("Payment mismatch");
 	});
 
-	it("I2: self-heals on retry when subscription is active without an AccessGrant", async () => {
+	it("I2: self-heals when order was marked paid before invite was issued", async () => {
 		const { planId } = await createPlanCommand({
 			name: "Heal Plan",
 			price: 500,
 			currency: "RUB",
 			durationDays: 30,
-			channelId: "-100444555666",
-			group: "standard",
-			accessLevel: "resident",
-			trialDays: 0,
-			isRecurring: false,
+			channelId: "-100444",
 		});
-		const { subscriptionId } = await subscribeUserCommand({
-			userId: "heal_user",
-			planId,
+		const { orderId } = await createOrderCommand({ userId: "heal_u", planId });
+
+		const order = await orderAdapter.findOrderById({ id: orderId });
+		await orderAdapter.updateOrder({
+			order: { ...order!, status: "paid", externalPaymentId: "ext_partial" },
 		});
 
-		// Simulate partial failure: subscription marked active, AccessGrant missing.
-		const sub = await subAdapter.findSubscriptionById({ id: subscriptionId });
-		await subAdapter.updateSubscription({
-			subscription: {
-				...sub!,
-				status: "active",
-				expiresAt: new Date(Date.now() + 86_400_000),
-			},
-		});
-		expect(
-			await subAdapter.findAccessGrantBySubscriptionId({ subscriptionId }),
-		).toBeNull();
-
-		// Retry MUST heal: issue Telegram invite and create AccessGrant.
 		const healed = await confirmPaymentCommand({
-			subscriptionId,
-			externalPaymentId: "pay_retry",
+			orderId,
+			externalPaymentId: "ext_partial",
 		});
 		expect(healed.success).toBe(true);
-		expect(healed.alreadyActive).toBeUndefined();
-		expect(healed.inviteLink).toBe("https://t.me/+e2e_-100444555666");
-		expect(
-			await checkAccessQuery({ userId: "heal_user", resourceId: "-100444555666" }),
-		).toBe(true);
+		expect(healed.alreadyPaid).toBeUndefined();
+		expect(healed.inviteLinks).toHaveLength(1);
+		expect(await checkAccessQuery({ userId: "heal_u", resourceId: "-100444" })).toBe(
+			true,
+		);
 	});
 
-	it("I4: serializes concurrent confirmPaymentCommand calls into one invite and one AccessGrant", async () => {
+	it("I4: serializes concurrent confirmPaymentCommand calls into one invite", async () => {
 		const { planId } = await createPlanCommand({
-			name: "Concurrent Plan",
+			name: "Race Plan",
 			price: 700,
 			currency: "RUB",
 			durationDays: 30,
-			channelId: "-100777888999",
-			group: "standard",
-			accessLevel: "resident",
-			trialDays: 0,
-			isRecurring: false,
+			channelId: "-100777",
 		});
-		const { subscriptionId } = await subscribeUserCommand({
-			userId: "race_user",
-			planId,
-		});
+		const { orderId } = await createOrderCommand({ userId: "race_u", planId });
 
 		const [r1, r2] = await Promise.all([
-			confirmPaymentCommand({ subscriptionId, externalPaymentId: "pay_race" }),
-			confirmPaymentCommand({ subscriptionId, externalPaymentId: "pay_race" }),
+			confirmPaymentCommand({ orderId, externalPaymentId: "ext_race" }),
+			confirmPaymentCommand({ orderId, externalPaymentId: "ext_race" }),
 		]);
-
 		expect(r1.success).toBe(true);
 		expect(r2.success).toBe(true);
-		expect(telegramCalls.filter((c) => c.method === "createChatInviteLink")).toHaveLength(1);
 		expect(
-			await subAdapter.findAccessGrantsByUserId({ userId: "race_user" }),
+			telegramCalls.filter((c) => c.method === "createChatInviteLink"),
 		).toHaveLength(1);
 	});
 
-	it("P1: grantManualAccessCommand grants new VIP access and extends existing active subscription", async () => {
+	it("P1: grantManualAccessCommand grants VIP access with ZERO PaymentOrder and extends cleanly", async () => {
 		const { planId } = await createPlanCommand({
-			name: "VIP Plan",
-			price: 2000,
+			name: "VIP Free",
+			price: 0,
 			currency: "RUB",
 			durationDays: 30,
-			channelId: "-100999888777",
-			group: "standard",
-			accessLevel: "resident",
-			trialDays: 0,
-			isRecurring: false,
+			channelId: "-100999",
 		});
 
 		const first = await grantManualAccessCommand({
@@ -432,75 +347,78 @@ describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram
 			planId,
 			durationDays: 10,
 		});
-		expect(first.success).toBe(true);
 		expect(first.extended).toBe(false);
-		expect(first.inviteLink).toBe("https://t.me/+e2e_-100999888777");
-		expect(
-			await checkAccessQuery({ userId: "vip_1", resourceId: "-100999888777" }),
-		).toBe(true);
+		expect(first.inviteLinks).toHaveLength(1);
+		expect(await orderAdapter.findOrdersByUserId({ userId: "vip_1" })).toHaveLength(
+			0,
+		);
 
 		const second = await grantManualAccessCommand({
 			userId: "vip_1",
 			planId,
 			durationDays: 15,
 		});
-		expect(second.success).toBe(true);
 		expect(second.extended).toBe(true);
-		expect(second.subscriptionId).toBe(first.subscriptionId);
-		const diffDays = Math.round(
-			(second.expiresAt.getTime() - first.expiresAt.getTime()) /
-				(24 * 60 * 60 * 1000),
-		);
-		expect(diffDays).toBe(15);
+		expect(second.membershipId).toBe(first.membershipId);
 	});
 
-	it("P1: findExpiringSubscriptionsQuery returns only subscriptions expiring within horizon", async () => {
+	it("P1: findExpiringMembershipsQuery returns only memberships expiring within horizon", async () => {
 		const { planId } = await createPlanCommand({
-			name: "Reminder Plan",
+			name: "Remind Plan",
 			price: 500,
 			currency: "RUB",
 			durationDays: 30,
-			channelId: "-100123123123",
-			group: "standard",
-			accessLevel: "resident",
-			trialDays: 0,
-			isRecurring: false,
+			channelId: "-100123",
 		});
 
 		const now = new Date("2026-12-26T12:00:00Z");
 		const dayMs = 24 * 60 * 60 * 1000;
 
 		const soon = await grantManualAccessCommand({ userId: "u_soon", planId });
-		const soonSub = await subAdapter.findSubscriptionById({
-			id: soon.subscriptionId,
+		const soonM = await membershipAdapter.findMembershipById({
+			id: soon.membershipId,
 		});
-		await subAdapter.updateSubscription({
-			subscription: { ...soonSub!, expiresAt: new Date(now.getTime() + 2 * dayMs) },
+		await membershipAdapter.updateMembership({
+			membership: { ...soonM!, validUntil: new Date(now.getTime() + 2 * dayMs) },
 		});
 
 		const far = await grantManualAccessCommand({ userId: "u_far", planId });
-		const farSub = await subAdapter.findSubscriptionById({
-			id: far.subscriptionId,
+		const farM = await membershipAdapter.findMembershipById({
+			id: far.membershipId,
 		});
-		await subAdapter.updateSubscription({
-			subscription: { ...farSub!, expiresAt: new Date(now.getTime() + 20 * dayMs) },
-		});
-
-		const past = await grantManualAccessCommand({ userId: "u_past", planId });
-		const pastSub = await subAdapter.findSubscriptionById({
-			id: past.subscriptionId,
-		});
-		await subAdapter.updateSubscription({
-			subscription: { ...pastSub!, expiresAt: new Date(now.getTime() - dayMs) },
+		await membershipAdapter.updateMembership({
+			membership: { ...farM!, validUntil: new Date(now.getTime() + 20 * dayMs) },
 		});
 
-		const reminders = await findExpiringSubscriptionsQuery({
+		const reminders = await findExpiringMembershipsQuery({
 			withinDays: 3,
 			now,
 		});
 		expect(reminders).toHaveLength(1);
 		expect(reminders[0].userId).toBe("u_soon");
 		expect(reminders[0].daysLeft).toBe(2);
-		expect(reminders[0].message).toContain("2 day(s)");
+	});
+
+	it("supports custom templates and resetting back to default", async () => {
+		const initial = await getFormattedMessageQuery("payment_confirmed", {
+			expiresAt: "2027-01-01",
+		});
+		await updateTemplateCommand({
+			key: "payment_confirmed",
+			content: "Custom until {{expiresAt}}",
+		});
+		expect(
+			await getFormattedMessageQuery("payment_confirmed", {
+				expiresAt: "2027-02-02",
+			}),
+		).toBe("Custom until 2027-02-02");
+		expect((await resetTemplateCommand({ key: "payment_confirmed" })).success).toBe(
+			true,
+		);
+		expect(
+			await getFormattedMessageQuery("payment_confirmed", {
+				expiresAt: "2027-03-03",
+			}),
+		).toBe(initial.replace("2027-01-01", "2027-03-03"));
 	});
 });

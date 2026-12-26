@@ -1,145 +1,159 @@
 import { z } from "zod";
-import { Subscription, AccessGrant, Plan } from "../../domain";
+import { PaymentOrder, Membership, Plan } from "../../domain";
 import { PlanManagementFeature } from "../features/plan-management.feature";
-import { SubscriptionFeature } from "../features/subscription.feature";
+import { BillingFeature } from "../features/billing.feature";
+import { MembershipFeature } from "../features/membership.feature";
 import { TelegramFeature } from "../features/telegram.feature";
 import { LoggingFeature } from "../features/logging.feature";
 
 const ConfirmPaymentInputSchema = z.object({
-	subscriptionId: z.string().uuid(),
+	orderId: z.string().uuid(),
 	externalPaymentId: z.string(),
-	paidAmount: z.number().positive().optional(),
+	paidAmount: z.number().nonnegative().optional(),
 	paidCurrency: z.string().length(3).optional(),
 });
 
 type ConfirmPaymentInput = z.infer<typeof ConfirmPaymentInputSchema>;
 
-// Serialize concurrent webhook deliveries for the same subscriptionId inside one process.
-const inFlightConfirmations = new Map<
-	string,
-	Promise<{
-		success: boolean;
-		alreadyActive?: boolean;
-		userId: string;
-		inviteLink?: string;
-		expiresAt?: Date;
-	}>
->();
+export interface ConfirmPaymentResult {
+	success: boolean;
+	alreadyPaid?: boolean;
+	userId: string;
+	membershipId: string;
+	inviteLinks: Array<{ resourceId: string; inviteLink: string }>;
+	validUntil: Date;
+}
 
-async function runConfirmPayment(input: ConfirmPaymentInput) {
-	const { subscriptionId, paidAmount, paidCurrency } = input;
+// I4: Serialize concurrent webhook deliveries for the same orderId in-process.
+const inFlightConfirmations = new Map<string, Promise<ConfirmPaymentResult>>();
 
-	const {
-		findSubscriptionById,
-		updateSubscription,
-		findAccessGrantBySubscriptionId,
-		saveAccessGrant,
-	} = SubscriptionFeature.use();
+async function runConfirmPayment(
+	input: ConfirmPaymentInput,
+): Promise<ConfirmPaymentResult> {
+	const { orderId, externalPaymentId, paidAmount, paidCurrency } = input;
+
+	const { findOrderById, updateOrder } = BillingFeature.use();
 	const { findPlanById } = PlanManagementFeature.use();
+	const {
+		findMembershipByUserAndPlan,
+		saveMembership,
+		updateMembership,
+	} = MembershipFeature.use();
 	const { grantTelegramAccess } = TelegramFeature.use();
 	const { logger } = LoggingFeature.use();
 
-	const subData = await findSubscriptionById({ id: subscriptionId });
-	if (!subData) throw new Error("Subscription not found");
+	const orderData = await findOrderById({ id: orderId });
+	if (!orderData) throw new Error("Payment order not found");
+	const order = PaymentOrder.create(orderData);
 
-	const subscription = Subscription.create(subData);
+	// I1: Domain verifies paid amount & currency against the order.
+	order.actions.assertPaymentMatches(paidAmount, paidCurrency);
 
-	// I1: If webhook provides amount/currency, verify they match the order.
-	if (paidAmount !== undefined && Math.abs(paidAmount - subscription.props.price) > 0.01) {
-		throw new Error(
-			`Payment amount mismatch: expected ${subscription.props.price}, got ${paidAmount}`,
-		);
-	}
-	if (
-		paidCurrency !== undefined &&
-		paidCurrency.toUpperCase() !== subscription.props.currency.toUpperCase()
-	) {
-		throw new Error(
-			`Payment currency mismatch: expected ${subscription.props.currency}, got ${paidCurrency}`,
-		);
-	}
-
-	const planData = await findPlanById({ id: subscription.props.planId });
+	const planData = await findPlanById({ id: order.props.planId });
 	if (!planData) throw new Error("Plan not found");
 	const plan = Plan.create(planData);
 
-	const existingGrant = await findAccessGrantBySubscriptionId({
-		subscriptionId: subscription.id,
+	const existingMembershipData = await findMembershipByUserAndPlan({
+		userId: order.props.userId,
+		planId: plan.id,
 	});
 
-	// I2: Only treat as already complete if BOTH subscription is active AND an AccessGrant exists.
-	// If a previous attempt activated the subscription but Telegram failed before saving AccessGrant,
-	// fall through and self-heal by issuing the invite and saving the grant.
-	if (subscription.props.status === "active" && existingGrant) {
+	// I2: Already complete only if order is paid AND membership has inviteIssued.
+	if (
+		order.props.status === "paid" &&
+		existingMembershipData &&
+		existingMembershipData.inviteIssued
+	) {
 		await logger({
 			level: "info",
-			message: `Subscription ${subscription.id} is already active with grant (duplicate webhook ignored).`,
-			context: { userId: subscription.props.userId },
+			message: `Order ${order.id} already paid and provisioned (duplicate webhook ignored).`,
+			context: { userId: order.props.userId },
 		});
 		return {
 			success: true,
-			alreadyActive: true,
-			userId: subscription.props.userId,
-			inviteLink: undefined,
-			expiresAt: subscription.props.expiresAt,
+			alreadyPaid: true,
+			userId: order.props.userId,
+			membershipId: existingMembershipData.id,
+			inviteLinks: [],
+			validUntil: existingMembershipData.validUntil,
 		};
 	}
 
-	// Step 1: Ensure Telegram invite link is issued BEFORE marking subscription complete,
-	// or recover cleanly if subscription was already active without a grant.
-	const { inviteLink } = await grantTelegramAccess({
-		userId: subscription.props.userId,
-		resourceId: plan.props.channelId,
-	});
-
-	if (subscription.props.status !== "active") {
-		subscription.actions.activate(plan.props.durationDays);
-		await updateSubscription({ subscription: subscription.props });
+	// Issue invite links for every resource in the plan (multi-channel bundles supported).
+	const inviteLinks: Array<{ resourceId: string; inviteLink: string }> = [];
+	for (const resource of plan.props.resources) {
+		const { inviteLink } = await grantTelegramAccess({
+			userId: order.props.userId,
+			resourceId: resource.id,
+		});
+		inviteLinks.push({ resourceId: resource.id, inviteLink });
 	}
 
-	if (!existingGrant) {
-		const accessGrant = AccessGrant.create({
+	let membership: Membership;
+	if (existingMembershipData) {
+		membership = Membership.create(existingMembershipData);
+		if (order.props.status !== "paid") {
+			membership.actions.extend(plan.props.durationDays, plan.props.resources);
+		}
+		membership.actions.markInviteIssued();
+		await updateMembership({ membership: membership.props });
+	} else {
+		const now = new Date();
+		membership = Membership.create({
 			id: crypto.randomUUID(),
-			userId: subscription.props.userId,
-			resourceId: plan.props.channelId,
-			resourceType: "telegram_channel",
+			userId: order.props.userId,
+			planId: plan.id,
+			resources: plan.props.resources,
 			status: "active",
-			subscriptionId: subscription.id,
-			createdAt: new Date(),
-			updatedAt: new Date(),
+			validUntil: now,
+			inviteIssued: false,
+			createdAt: now,
+			updatedAt: now,
 		});
-		await saveAccessGrant({ accessGrant: accessGrant.props });
+		membership.actions.extend(
+			plan.props.durationDays,
+			plan.props.resources,
+			now,
+		);
+		membership.actions.markInviteIssued(now);
+		await saveMembership({ membership: membership.props });
+	}
+
+	if (order.props.status === "pending") {
+		order.actions.markPaid(externalPaymentId, membership.id);
+		await updateOrder({ order: order.props });
 	}
 
 	await logger({
 		level: "info",
-		message: `Subscription ${subscription.id} activated. Access granted.`,
+		message: `Order ${order.id} confirmed. Membership ${membership.id} active.`,
 		context: {
-			userId: subscription.props.userId,
-			inviteLink,
-			channelId: plan.props.channelId,
+			userId: order.props.userId,
+			membershipId: membership.id,
+			resources: plan.props.resources.map((r) => r.id),
 		},
 	});
 
 	return {
 		success: true,
-		userId: subscription.props.userId,
-		inviteLink,
-		expiresAt: subscription.props.expiresAt,
+		userId: order.props.userId,
+		membershipId: membership.id,
+		inviteLinks,
+		validUntil: membership.props.validUntil,
 	};
 }
 
 export const confirmPaymentCommand = async (rawInput: ConfirmPaymentInput) => {
 	const input = ConfirmPaymentInputSchema.parse(rawInput);
 
-	const existing = inFlightConfirmations.get(input.subscriptionId);
+	const existing = inFlightConfirmations.get(input.orderId);
 	if (existing) {
 		return existing;
 	}
 
 	const promise = runConfirmPayment(input).finally(() => {
-		inFlightConfirmations.delete(input.subscriptionId);
+		inFlightConfirmations.delete(input.orderId);
 	});
-	inFlightConfirmations.set(input.subscriptionId, promise);
+	inFlightConfirmations.set(input.orderId, promise);
 	return promise;
 };

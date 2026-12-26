@@ -19,8 +19,7 @@
     "domain/**/*.ts",
     "application/**/*.ts",
     "infrastructure/**/*.ts",
-    "vendor/sotajs/**/*.ts",
-    "types/**/*.d.ts"
+    "vendor/sotajs/**/*.ts"
   ],
   "exclude": ["node_modules", "dist"]
 }

@@ -1,5 +1,7 @@
 import { FeaturePorts } from "@sotajs/core";
+import { toMinorUnits } from "../../domain";
 import { PaymentFeature } from "../../application/features/payment.feature";
+import type { MoneyDto } from "../../application/paywall.dto";
 
 export interface TelegramNativeAdapterOptions {
 	productName?: string;
@@ -23,15 +25,10 @@ export class TelegramNativePaymentAdapter
 	}
 
 	async paymentProvider(input: {
-		subscriptionId: string;
-		amount: number;
-		currency: string;
+		orderId: string;
+		money: MoneyDto;
 	}): Promise<{ paymentUrl: string; externalId: string }> {
-		const isStars = input.currency.toUpperCase() === "XTR";
-		// Telegram Stars (XTR) has no minor units (1 Star = 1), fiat currencies use minor units (* 100).
-		const unitAmount = isStars
-			? Math.round(input.amount)
-			: Math.round(input.amount * 100);
+		const isStars = input.money.currency.toUpperCase() === "XTR";
 
 		const response = await fetch(
 			`https://api.telegram.org/bot${this.botToken}/createInvoiceLink`,
@@ -40,11 +37,11 @@ export class TelegramNativePaymentAdapter
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({
 					title: this.productName,
-					description: `Subscription ${input.subscriptionId}`,
-					payload: input.subscriptionId,
+					description: `Order ${input.orderId}`,
+					payload: input.orderId,
 					provider_token: isStars ? "" : this.providerToken,
-					currency: input.currency.toUpperCase(),
-					prices: [{ label: "Access", amount: unitAmount }],
+					currency: input.money.currency.toUpperCase(),
+					prices: [{ label: "Access", amount: toMinorUnits(input.money) }],
 				}),
 			},
 		);
@@ -63,7 +60,7 @@ export class TelegramNativePaymentAdapter
 
 		return {
 			paymentUrl: data.result,
-			externalId: input.subscriptionId,
+			externalId: input.orderId,
 		};
 	}
 }

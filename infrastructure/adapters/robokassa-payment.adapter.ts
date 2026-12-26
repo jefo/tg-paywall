@@ -1,6 +1,7 @@
 import { createHash, randomInt } from "crypto";
 import { FeaturePorts } from "@sotajs/core";
 import { PaymentFeature } from "../../application/features/payment.feature";
+import type { MoneyDto } from "../../application/paywall.dto";
 
 export interface RobokassaAdapterOptions {
 	productName?: string;
@@ -27,18 +28,16 @@ export class RobokassaPaymentAdapter
 	}
 
 	async paymentProvider(input: {
-		subscriptionId: string;
-		amount: number;
-		currency: string;
+		orderId: string;
+		money: MoneyDto;
 	}): Promise<{ paymentUrl: string; externalId: string }> {
-		// Combine seconds with random suffix to stay within 32-bit positive int while avoiding same-second collisions.
-		const invId = (Math.floor(Date.now() / 1000) % 1_000_000) * 1000 + randomInt(0, 999);
-		const outSum = input.amount.toFixed(2);
+		const invId =
+			(Math.floor(Date.now() / 1000) % 1_000_000) * 1000 + randomInt(0, 999);
+		const outSum = input.money.amount.toFixed(2);
 
-		// Robokassa signature: Login:OutSum:InvId:Pass1:shp_subscriptionId=...
 		const signatureValue = createHash("md5")
 			.update(
-				`${this.login}:${outSum}:${invId}:${this.pass1}:shp_subscriptionId=${input.subscriptionId}`,
+				`${this.login}:${outSum}:${invId}:${this.pass1}:shp_orderId=${input.orderId}`,
 			)
 			.digest("hex");
 
@@ -46,16 +45,14 @@ export class RobokassaPaymentAdapter
 			MerchantLogin: this.login,
 			OutSum: outSum,
 			InvId: String(invId),
-			Description: `${this.productName}: ${input.subscriptionId}`,
+			Description: `${this.productName}: ${input.orderId}`,
 			SignatureValue: signatureValue,
 			IsTest: this.isTest ? "1" : "0",
-			shp_subscriptionId: input.subscriptionId,
+			shp_orderId: input.orderId,
 		});
 
-		const baseUrl = "https://auth.robokassa.ru/Merchant/Index.aspx";
-
 		return {
-			paymentUrl: `${baseUrl}?${params.toString()}`,
+			paymentUrl: `https://auth.robokassa.ru/Merchant/Index.aspx?${params.toString()}`,
 			externalId: String(invId),
 		};
 	}

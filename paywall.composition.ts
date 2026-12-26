@@ -1,26 +1,23 @@
 /**
  * TG Paywall: Composition Root
  *
- * Defaults to local SQLite for zero-config startup.
- * Set DATABASE_TYPE=postgres and DATABASE_URL=... for production PostgreSQL.
+ * Uses SQLite by default for zero-config single-node deployments.
  */
 
 import { defineCore } from "@sotajs/core";
 import {
 	PlanManagementFeature,
-	SubscriptionFeature,
+	BillingFeature,
+	MembershipFeature,
 	PaymentFeature,
 	TelegramFeature,
 	LoggingFeature,
 	MessagingFeature,
-	DeploymentFeature,
 } from "./application";
 import {
-	YandexPostgresPlanAdapter,
-	YandexPostgresSubscriptionAdapter,
-	YandexPostgresTemplateAdapter,
 	SqlitePlanAdapter,
-	SqliteSubscriptionAdapter,
+	SqliteOrderAdapter,
+	SqliteMembershipAdapter,
 	SqliteTemplateAdapter,
 	MockPaymentAdapter,
 	TelegramNativePaymentAdapter,
@@ -37,19 +34,21 @@ const config = getConfig();
 
 export const core = defineCore({
 	plans: PlanManagementFeature,
-	subscriptions: SubscriptionFeature,
+	billing: BillingFeature,
+	memberships: MembershipFeature,
 	payment: PaymentFeature,
 	telegram: TelegramFeature,
 	logging: LoggingFeature,
 	messaging: MessagingFeature,
-	deployment: DeploymentFeature,
 });
 
 function createPaymentAdapter() {
 	switch (config.paymentProvider) {
 		case "telegram_stars":
 			if (!config.botToken) {
-				throw new Error("BOT_TOKEN is required for PAYMENT_PROVIDER=telegram_stars");
+				throw new Error(
+					"BOT_TOKEN is required for PAYMENT_PROVIDER=telegram_stars",
+				);
 			}
 			return new TelegramNativePaymentAdapter(config.botToken, "", {
 				productName: config.appName,
@@ -107,43 +106,18 @@ function createPaymentAdapter() {
 	}
 }
 
-class StubDeploymentAdapter {
-	async deploy(input: { name: string }): Promise<{
-		success: true;
-		url: string;
-		functionId: string;
-	}> {
-		console.log("[STUB] Deploy called for:", input.name);
-		return {
-			success: true,
-			url: "https://stub.local/test",
-			functionId: "test-id",
-		};
-	}
-}
-
-const useSqlite = config.databaseType === "sqlite";
-
 core.bind({
-	plans: useSqlite
-		? new SqlitePlanAdapter(config.sqlitePath)
-		: YandexPostgresPlanAdapter,
-	subscriptions: useSqlite
-		? new SqliteSubscriptionAdapter(config.sqlitePath)
-		: YandexPostgresSubscriptionAdapter,
-	messaging: useSqlite
-		? new SqliteTemplateAdapter(config.sqlitePath)
-		: YandexPostgresTemplateAdapter,
+	plans: new SqlitePlanAdapter(config.sqlitePath),
+	billing: new SqliteOrderAdapter(config.sqlitePath),
+	memberships: new SqliteMembershipAdapter(config.sqlitePath),
+	messaging: new SqliteTemplateAdapter(config.sqlitePath),
 	payment: createPaymentAdapter(),
 	telegram: new RealTelegramAdapter(config.botToken || "demo_token"),
 	logging: ConsoleLoggerAdapter,
-	deployment: StubDeploymentAdapter,
 });
 
 core.validate();
 
 console.log(`[CORE] ${config.appName} initialized`);
-console.log(
-	`   Database: ${config.databaseType} (${useSqlite ? config.sqlitePath : config.databaseUrl?.split("@").pop() || "missing DATABASE_URL"})`,
-);
+console.log(`   Database: sqlite (${config.sqlitePath})`);
 console.log(`   Payment Provider: ${config.paymentProvider}`);

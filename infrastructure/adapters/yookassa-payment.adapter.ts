@@ -1,5 +1,6 @@
 import { FeaturePorts } from "@sotajs/core";
 import { PaymentFeature } from "../../application/features/payment.feature";
+import type { MoneyDto } from "../../application/paywall.dto";
 
 export interface YookassaAdapterOptions {
 	productName?: string;
@@ -30,30 +31,29 @@ export class YookassaPaymentAdapter
 	}
 
 	async paymentProvider(input: {
-		subscriptionId: string;
-		amount: number;
-		currency: string;
+		orderId: string;
+		money: MoneyDto;
 	}): Promise<{ paymentUrl: string; externalId: string }> {
 		const response = await fetch("https://api.yookassa.ru/v3/payments", {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
 				Authorization: this.authHeader,
-				"Idempotence-Key": input.subscriptionId,
+				"Idempotence-Key": input.orderId,
 			},
 			body: JSON.stringify({
 				amount: {
-					value: input.amount.toFixed(2),
-					currency: input.currency,
+					value: input.money.amount.toFixed(2),
+					currency: input.money.currency,
 				},
 				confirmation: {
 					type: "redirect",
 					return_url: this.returnUrl,
 				},
 				capture: true,
-				description: `${this.productName} (${input.subscriptionId})`,
+				description: `${this.productName} (${input.orderId})`,
 				metadata: {
-					subscriptionId: input.subscriptionId,
+					orderId: input.orderId,
 				},
 			}),
 		});

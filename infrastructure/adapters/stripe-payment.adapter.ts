@@ -1,5 +1,7 @@
 import { FeaturePorts } from "@sotajs/core";
+import { toMinorUnits } from "../../domain";
 import { PaymentFeature } from "../../application/features/payment.feature";
+import type { MoneyDto } from "../../application/paywall.dto";
 
 export interface StripeAdapterOptions {
 	productName?: string;
@@ -20,9 +22,8 @@ export class StripePaymentAdapter
 	}
 
 	async paymentProvider(input: {
-		subscriptionId: string;
-		amount: number;
-		currency: string;
+		orderId: string;
+		money: MoneyDto;
 	}): Promise<{ paymentUrl: string; externalId: string }> {
 		const response = await fetch(
 			"https://api.stripe.com/v1/checkout/sessions",
@@ -34,15 +35,16 @@ export class StripePaymentAdapter
 				},
 				body: new URLSearchParams({
 					mode: "payment",
-					"line_items[0][price_data][currency]": input.currency.toLowerCase(),
+					"line_items[0][price_data][currency]":
+						input.money.currency.toLowerCase(),
 					"line_items[0][price_data][product_data][name]": this.productName,
 					"line_items[0][price_data][unit_amount]": String(
-						Math.round(input.amount * 100),
+						toMinorUnits(input.money),
 					),
 					"line_items[0][quantity]": "1",
 					success_url: this.successUrl,
-					client_reference_id: input.subscriptionId,
-					"metadata[subscriptionId]": input.subscriptionId,
+					client_reference_id: input.orderId,
+					"metadata[orderId]": input.orderId,
 				}),
 			},
 		);
@@ -59,9 +61,6 @@ export class StripePaymentAdapter
 			);
 		}
 
-		return {
-			paymentUrl: data.url,
-			externalId: data.id,
-		};
+		return { paymentUrl: data.url, externalId: data.id };
 	}
 }
