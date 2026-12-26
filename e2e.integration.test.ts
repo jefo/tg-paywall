@@ -421,4 +421,141 @@ describe("TG Paywall E2E Integration (Clean Domain + Real SQLite + Webhooks)", (
 			}),
 		).toBe(initial.replace("2027-01-01", "2027-03-03"));
 	});
+
+	it("Negative paths: rejects duplicate plan names, unknown plan/order/membership IDs, double revoke, and invalid template keys", async () => {
+		const { planId } = await createPlanCommand({
+			name: "Unique Plan",
+			price: 100,
+			currency: "RUB",
+			durationDays: 30,
+			channelId: "-1001",
+		});
+
+		await expect(
+			createPlanCommand({
+				name: "Unique Plan",
+				price: 200,
+				currency: "RUB",
+				durationDays: 30,
+				channelId: "-1002",
+			}),
+		).rejects.toThrow('Plan with name "Unique Plan" already exists');
+
+		await expect(
+			createOrderCommand({ userId: "u1", planId: crypto.randomUUID() }),
+		).rejects.toThrow("Plan not found");
+
+		await expect(
+			confirmPaymentCommand({
+				orderId: crypto.randomUUID(),
+				externalPaymentId: "ext_missing",
+			}),
+		).rejects.toThrow("Payment order not found");
+
+		await expect(
+			revokeMembershipCommand({ membershipId: crypto.randomUUID() }),
+		).rejects.toThrow("Membership not found");
+
+		const granted = await grantManualAccessCommand({ userId: "3001", planId });
+		await revokeMembershipCommand({ membershipId: granted.membershipId });
+		await expect(
+			revokeMembershipCommand({ membershipId: granted.membershipId }),
+		).rejects.toThrow("Membership is already revoked");
+
+		await expect(
+			updateTemplateCommand({ key: "nonexistent" as any, content: "x" }),
+		).rejects.toThrow();
+		expect(
+			(await resetTemplateCommand({ key: "nonexistent" })).success,
+		).toBe(false);
+	});
+
+	it("Failure isolation: Telegram outage during confirmPayment keeps order pending and retry succeeds; outage on one expired user does not block revoking another", async () => {
+		const { planId } = await createPlanCommand({
+			name: "Resilient Plan",
+			price: 300,
+			currency: "RUB",
+			durationDays: 30,
+			channelId: "-100888",
+		});
+
+		// 1. Telegram fails on first confirmPayment attempt
+		const { orderId } = await createOrderCommand({ userId: "1001", planId });
+		const prevFetch = globalThis.fetch;
+		let failCreateInvite = true;
+		globalThis.fetch = (async (
+			url: string | URL | Request,
+			init?: RequestInit,
+		) => {
+			if (String(url).endsWith("/createChatInviteLink") && failCreateInvite) {
+				return new Response(
+					JSON.stringify({ ok: false, description: "Telegram 503" }),
+				);
+			}
+			return prevFetch(url, init);
+		}) as unknown as typeof fetch;
+
+		await expect(
+			confirmPaymentCommand({ orderId, externalPaymentId: "ext_retry_1" }),
+		).rejects.toThrow("Telegram 503");
+
+		// Order must remain pending (not prematurely marked paid)
+		expect((await orderAdapter.findOrderById({ id: orderId }))?.status).toBe(
+			"pending",
+		);
+
+		// Telegram recovers -> retry succeeds cleanly
+		failCreateInvite = false;
+		const recovered = await confirmPaymentCommand({
+			orderId,
+			externalPaymentId: "ext_retry_1",
+		});
+		expect(recovered.success).toBe(true);
+		expect((await orderAdapter.findOrderById({ id: orderId }))?.status).toBe(
+			"paid",
+		);
+
+		// 2. Two expired users: Telegram fails on user 2001, must still revoke user 2002
+		const m1 = await grantManualAccessCommand({ userId: "2001", planId });
+		const m2 = await grantManualAccessCommand({ userId: "2002", planId });
+		const past = new Date(Date.now() - 60_000);
+		for (const id of [m1.membershipId, m2.membershipId]) {
+			const row = await membershipAdapter.findMembershipById({ id });
+			await membershipAdapter.updateMembership({
+				membership: { ...row!, validUntil: past },
+			});
+		}
+
+		globalThis.fetch = (async (
+			url: string | URL | Request,
+			init?: RequestInit,
+		) => {
+			const body = init?.body ? JSON.parse(String(init.body)) : {};
+			if (String(url).endsWith("/banChatMember") && body.user_id === 2001) {
+				return new Response(
+					JSON.stringify({ ok: false, description: "Bot kicked from chat" }),
+				);
+			}
+			return prevFetch(url, init);
+		}) as unknown as typeof fetch;
+
+		const stats = await revokeExpiredMembershipsCommand();
+		expect(stats.processedCount).toBe(2);
+		expect(stats.revokedCount).toBe(1);
+		expect(
+			stats.details.find((d) => d.userId === "2001")?.revoked,
+		).toBe(false);
+		expect(
+			stats.details.find((d) => d.userId === "2002")?.revoked,
+		).toBe(true);
+		// Failed user stays active for next retry; succeeded user is expired
+		expect(
+			(await membershipAdapter.findMembershipById({ id: m1.membershipId }))
+				?.status,
+		).toBe("active");
+		expect(
+			(await membershipAdapter.findMembershipById({ id: m2.membershipId }))
+				?.status,
+		).toBe("expired");
+	});
 });
