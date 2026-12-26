@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { MessagingFeature } from "../features/messaging.feature";
+import { DEFAULT_TEMPLATES } from "../queries/get-formatted-message.query";
 
 /**
- * Command: Reset template to default.
+ * Command: Reset a message template back to its default content.
  */
 
 const ResetTemplateInputSchema = z.object({
@@ -19,17 +20,9 @@ export const resetTemplateCommand = async (
 	input: ResetTemplateInput,
 ): Promise<ResetTemplateResult> => {
 	const command = ResetTemplateInputSchema.parse(input);
-	const { saveTemplate } = MessagingFeature.use();
+	const { deleteTemplate } = MessagingFeature.use();
 
-	const defaultTemplates: Record<string, string> = {
-		payment_confirmed: `✅ <b>Оплата подтверждена!</b>\n\nВаш доступ к сообществу активирован.\n⏳ Период участия: {{durationDays}} дней.`,
-		join_success: `🎉 <b>Добро пожаловать в Product Accelerator!</b>\n\nВаш доступ активирован на {{durationDays}} дней.\n\nДелитесь кейсами, задавайте вопросы, нетворкайте!`,
-		join_declined: `❌ <b>Доступ отклонён</b>\n\nК сожалению, ваша подписка неактивна или истекла.\n\nДля получения доступа оформите участие в Product Accelerator.`,
-	};
-
-	const defaultContent = defaultTemplates[command.key];
-
-	if (!defaultContent) {
+	if (!(command.key in DEFAULT_TEMPLATES)) {
 		return {
 			success: false,
 			error: `Template "${command.key}" not found`,
@@ -37,19 +30,16 @@ export const resetTemplateCommand = async (
 	}
 
 	try {
-		await saveTemplate({
-			key: command.key,
-			content: defaultContent,
-		});
-
+		await deleteTemplate({ key: command.key });
 		return {
 			success: true,
 			message: `Template "${command.key}" reset to default`,
 		};
-	} catch (error: any) {
+	} catch (error: unknown) {
+		const message = error instanceof Error ? error.message : String(error);
 		return {
 			success: false,
-			error: error.message,
+			error: message,
 		};
 	}
 };

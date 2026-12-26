@@ -10,7 +10,6 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@ngrok/ngrok": "^1.7.0",
     "grammy": "^1.41.1",
     "pg": "^8.20.0",
     "zod": "^4.1.9"

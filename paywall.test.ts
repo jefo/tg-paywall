@@ -15,6 +15,7 @@ import {
 	revokeAccessCommand,
 	listPlansQuery,
 	findSubscriptionByUserIdQuery,
+	checkAccessQuery,
 } from "./application";
 
 // Wrapper classes for testing (similar to composition.ts)
@@ -402,5 +403,50 @@ describe("TG Paywall System", () => {
 		});
 		expect(second.success).toBe(true);
 		expect(second.alreadyActive).toBe(true);
+	});
+
+	it("checkAccessQuery rejects expired subscriptions even if grant is still active", async () => {
+		const { planId } = await createPlanCommand({
+			name: "Expiry Guard Plan",
+			price: 15,
+			currency: "USD",
+			durationDays: 30,
+			channelId: "channel-guard",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
+		});
+		const { subscriptionId } = await subscribeUserCommand({
+			userId: "guard-user",
+			planId,
+		});
+		await confirmPaymentCommand({
+			subscriptionId,
+			externalPaymentId: "ext-guard",
+		});
+
+		expect(
+			await checkAccessQuery({ userId: "guard-user", resourceId: "channel-guard" }),
+		).toBe(true);
+
+		const adapter = new TestSubscriptionAdapter();
+		await adapter.updateSubscription({
+			subscription: {
+				id: subscriptionId,
+				userId: "guard-user",
+				planId,
+				status: "active",
+				expiresAt: new Date(Date.now() - 60_000),
+				price: 15,
+				currency: "USD",
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			},
+		});
+
+		expect(
+			await checkAccessQuery({ userId: "guard-user", resourceId: "channel-guard" }),
+		).toBe(false);
 	});
 });
