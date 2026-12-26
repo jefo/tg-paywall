@@ -47,6 +47,8 @@ async function run() {
 						const result = await confirmPaymentCommand({
 							subscriptionId: verified.subscriptionId,
 							externalPaymentId: verified.externalPaymentId,
+							paidAmount: verified.paidAmount,
+							paidCurrency: verified.paidCurrency,
 						});
 
 						if (result.success && !result.alreadyActive && result.inviteLink) {

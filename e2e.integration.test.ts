@@ -239,7 +239,7 @@ describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram
 				},
 			},
 		});
-		const t = "1700000000";
+		const t = String(Math.floor(Date.now() / 1000));
 		const v1 = createHmac("sha256", WEBHOOK_CONFIG.stripeWebhookSecret)
 			.update(`${t}.${stripeBody}`)
 			.digest("hex");
@@ -297,5 +297,118 @@ describe("TG Paywall E2E Integration (Real SQLite + Verified Webhooks + Telegram
 		expect(afterReset).toBe(
 			initial.replace("2027-01-01", "2027-03-03"),
 		);
+	});
+
+	it("I1: rejects payment confirmation when amount or currency does not match order", async () => {
+		const { planId } = await createPlanCommand({
+			name: "Price Guard Plan",
+			price: 1000,
+			currency: "RUB",
+			durationDays: 30,
+			channelId: "-100111222333",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
+		});
+		const { subscriptionId } = await subscribeUserCommand({
+			userId: "buyer_1",
+			planId,
+		});
+
+		await expect(
+			confirmPaymentCommand({
+				subscriptionId,
+				externalPaymentId: "pay_bad_amt",
+				paidAmount: 100,
+				paidCurrency: "RUB",
+			}),
+		).rejects.toThrow("Payment amount mismatch");
+
+		await expect(
+			confirmPaymentCommand({
+				subscriptionId,
+				externalPaymentId: "pay_bad_cur",
+				paidAmount: 1000,
+				paidCurrency: "USD",
+			}),
+		).rejects.toThrow("Payment currency mismatch");
+
+		expect(
+			await checkAccessQuery({ userId: "buyer_1", resourceId: "-100111222333" }),
+		).toBe(false);
+	});
+
+	it("I2: self-heals on retry when subscription is active without an AccessGrant", async () => {
+		const { planId } = await createPlanCommand({
+			name: "Heal Plan",
+			price: 500,
+			currency: "RUB",
+			durationDays: 30,
+			channelId: "-100444555666",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
+		});
+		const { subscriptionId } = await subscribeUserCommand({
+			userId: "heal_user",
+			planId,
+		});
+
+		// Simulate partial failure: subscription marked active, AccessGrant missing.
+		const sub = await subAdapter.findSubscriptionById({ id: subscriptionId });
+		await subAdapter.updateSubscription({
+			subscription: {
+				...sub!,
+				status: "active",
+				expiresAt: new Date(Date.now() + 86_400_000),
+			},
+		});
+		expect(
+			await subAdapter.findAccessGrantBySubscriptionId({ subscriptionId }),
+		).toBeNull();
+
+		// Retry MUST heal: issue Telegram invite and create AccessGrant.
+		const healed = await confirmPaymentCommand({
+			subscriptionId,
+			externalPaymentId: "pay_retry",
+		});
+		expect(healed.success).toBe(true);
+		expect(healed.alreadyActive).toBeUndefined();
+		expect(healed.inviteLink).toBe("https://t.me/+e2e_-100444555666");
+		expect(
+			await checkAccessQuery({ userId: "heal_user", resourceId: "-100444555666" }),
+		).toBe(true);
+	});
+
+	it("I4: serializes concurrent confirmPaymentCommand calls into one invite and one AccessGrant", async () => {
+		const { planId } = await createPlanCommand({
+			name: "Concurrent Plan",
+			price: 700,
+			currency: "RUB",
+			durationDays: 30,
+			channelId: "-100777888999",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
+		});
+		const { subscriptionId } = await subscribeUserCommand({
+			userId: "race_user",
+			planId,
+		});
+
+		const [r1, r2] = await Promise.all([
+			confirmPaymentCommand({ subscriptionId, externalPaymentId: "pay_race" }),
+			confirmPaymentCommand({ subscriptionId, externalPaymentId: "pay_race" }),
+		]);
+
+		expect(r1.success).toBe(true);
+		expect(r2.success).toBe(true);
+		expect(telegramCalls.filter((c) => c.method === "createChatInviteLink")).toHaveLength(1);
+		expect(
+			await subAdapter.findAccessGrantsByUserId({ userId: "race_user" }),
+		).toHaveLength(1);
 	});
 });

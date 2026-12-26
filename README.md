@@ -37,7 +37,7 @@ docker compose up -d --build
 curl http://localhost:4000/health
 ```
 
-See [docs/CLIENT_HANDOVER.md](docs/CLIENT_HANDOVER.md) for the complete freelancer deployment and handover checklist.
+See [docs/CLIENT_HANDOVER.md](docs/CLIENT_HANDOVER.md) for the complete freelancer deployment and handover checklist, [INVARIANTS.md](INVARIANTS.md) for our business-invariant release gate, and [docs/USE_CASES_AND_CJM.md](docs/USE_CASES_AND_CJM.md) for CJM and feature parity vs. analogous services.
 
 ## Features
 

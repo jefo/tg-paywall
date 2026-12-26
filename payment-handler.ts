@@ -22,6 +22,8 @@ export const handler = async (req: Request) => {
 		const result = await confirmPaymentCommand({
 			subscriptionId: verified.subscriptionId,
 			externalPaymentId: verified.externalPaymentId,
+			paidAmount: verified.paidAmount,
+			paidCurrency: verified.paidCurrency,
 		});
 
 		return Response.json({

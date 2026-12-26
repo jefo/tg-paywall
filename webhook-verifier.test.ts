@@ -71,7 +71,7 @@ describe("Webhook Verification Security", () => {
 			verifyAndParsePaymentWebhook(forged, BASE_CONFIG),
 		).rejects.toThrow(WebhookVerificationError);
 
-		const t = "1700000000";
+		const t = String(Math.floor(Date.now() / 1000));
 		const v1 = createHmac("sha256", "whsec_test")
 			.update(`${t}.${rawBody}`)
 			.digest("hex");
@@ -86,6 +86,23 @@ describe("Webhook Verification Security", () => {
 		const res = await verifyAndParsePaymentWebhook(valid, BASE_CONFIG);
 		expect(res.provider).toBe("stripe");
 		expect(res.subscriptionId).toBe("sub_stripe");
+
+		// I1: Replayed signature older than tolerance window (300s) MUST be rejected.
+		const oldT = String(Math.floor(Date.now() / 1000) - 600);
+		const oldV1 = createHmac("sha256", "whsec_test")
+			.update(`${oldT}.${rawBody}`)
+			.digest("hex");
+		const replayed = new Request("http://localhost/webhook/payment", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"Stripe-Signature": `t=${oldT},v1=${oldV1}`,
+			},
+			body: rawBody,
+		});
+		await expect(
+			verifyAndParsePaymentWebhook(replayed, BASE_CONFIG),
+		).rejects.toThrow(WebhookVerificationError);
 	});
 
 	it("verifies Robokassa MD5 SignatureValue", async () => {

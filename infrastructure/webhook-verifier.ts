@@ -5,6 +5,8 @@ export interface VerifiedPaymentWebhook {
 	provider: "stripe" | "yookassa" | "robokassa" | "prodamus" | "mock";
 	subscriptionId: string;
 	externalPaymentId: string;
+	paidAmount?: number;
+	paidCurrency?: string;
 }
 
 export class WebhookVerificationError extends Error {
@@ -23,11 +25,13 @@ function safeEqualHexOrUtf8(a: string, b: string): boolean {
 
 /**
  * Verifies Stripe-Signature header: t=<timestamp>,v1=<hmac_sha256(t + "." + rawBody, secret)>
+ * Rejects signatures outside the replay-protection tolerance window (default 300s).
  */
 export function verifyStripeSignature(
 	rawBody: string,
 	header: string | null,
 	secret: string,
+	options: { toleranceSeconds?: number; nowSeconds?: number } = {},
 ): boolean {
 	if (!header || !secret) return false;
 	const parts = Object.fromEntries(
@@ -37,6 +41,15 @@ export function verifyStripeSignature(
 		}),
 	);
 	if (!parts.t || !parts.v1) return false;
+	const timestamp = Number.parseInt(parts.t, 10);
+	if (!Number.isFinite(timestamp)) return false;
+
+	const toleranceSeconds = options.toleranceSeconds ?? 300;
+	const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+	if (Math.abs(nowSeconds - timestamp) > toleranceSeconds) {
+		return false;
+	}
+
 	const expected = createHmac("sha256", secret)
 		.update(`${parts.t}.${rawBody}`)
 		.digest("hex");
@@ -148,10 +161,16 @@ export async function verifyAndParsePaymentWebhook(
 		if (!subscriptionId) {
 			throw new WebhookVerificationError("Missing subscriptionId in Stripe event");
 		}
+		const amountTotal = body.data?.object?.amount_total;
+		const currency = body.data?.object?.currency;
 		return {
 			provider: "stripe",
 			subscriptionId: String(subscriptionId),
 			externalPaymentId: String(body.data?.object?.id || body.id || ""),
+			paidAmount:
+				typeof amountTotal === "number" ? amountTotal / 100 : undefined,
+			paidCurrency:
+				typeof currency === "string" ? currency.toUpperCase() : undefined,
 		};
 	}
 
