@@ -1,5 +1,4 @@
 ---
-const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 import Layout from '../../layouts/Layout.astro';
 import { 
   BarChart3, 
@@ -42,6 +41,7 @@ const recentEvents = [
   { user: '@jessica_ux', channel: 'Design Leadership', amount: '$30', time: '12 мин назад', type: 'payment' },
   { user: '@tech_lead_77', channel: 'Product Accelerator', amount: 'N/A', time: '15 мин назад', type: 'join_request' },
 ];
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 ---
 
 <Layout 

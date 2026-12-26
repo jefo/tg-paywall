@@ -1,5 +1,4 @@
 ---
-const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 import Layout from '../../layouts/Layout.astro';
 import { ArrowRight, TrendingUp, DollarSign } from 'lucide-astro';
 
@@ -18,6 +17,7 @@ const caseStudies = [
     ],
   },
 ];
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 ---
 
 <Layout
