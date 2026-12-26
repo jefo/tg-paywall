@@ -25,6 +25,23 @@ export const confirmPaymentCommand = async (input: ConfirmPaymentInput) => {
 	if (!subData) throw new Error("Subscription not found");
 
 	const subscription = Subscription.create(subData);
+
+	// Idempotency: payment providers routinely retry webhooks.
+	if (subscription.props.status === "active") {
+		await logger({
+			level: "info",
+			message: `Subscription ${subscription.id} is already active (duplicate webhook ignored).`,
+			context: { userId: subscription.props.userId },
+		});
+		return {
+			success: true,
+			alreadyActive: true,
+			userId: subscription.props.userId,
+			inviteLink: undefined,
+			expiresAt: subscription.props.expiresAt,
+		};
+	}
+
 	const planData = await findPlanById({ id: subscription.props.planId });
 	if (!planData) throw new Error("Plan not found");
 

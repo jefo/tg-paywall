@@ -112,6 +112,10 @@ export class TelegramPaywallBot {
       currency: "RUB",
       durationDays: data.duration,
       channelId: data.channelId,
+      group: "standard",
+      accessLevel: "resident",
+      trialDays: 0,
+      isRecurring: false,
     });
 
     return `✅ Тариф "${data.name}" успешно создан!`;

@@ -34,13 +34,15 @@ export const subscribeUserCommand = async (input: SubscribeUserInput) => {
 		updatedAt: new Date(),
 	});
 
+	// Save pending subscription BEFORE calling the external payment provider
+	// so webhooks can never arrive for a non-existent record.
+	await saveSubscription({ subscription: subscription.props });
+
 	const { paymentUrl } = await paymentProvider({
 		subscriptionId: subscription.id,
 		amount: plan.price,
 		currency: plan.currency,
 	});
-
-	await saveSubscription({ subscription: subscription.props });
 
 	await logger({
 		level: "info",

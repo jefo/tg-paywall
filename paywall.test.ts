@@ -202,6 +202,10 @@ describe("TG Paywall System", () => {
 			currency: "USD",
 			durationDays: 30,
 			channelId: "channel-1",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
 		});
 
 		// 2. Start subscription
@@ -240,6 +244,10 @@ describe("TG Paywall System", () => {
 			currency: "USD",
 			durationDays: 30,
 			channelId: "channel-1",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
 		});
 
 		// 2. Try to create second plan with same name
@@ -250,6 +258,10 @@ describe("TG Paywall System", () => {
 				currency: "USD",
 				durationDays: 60,
 				channelId: "channel-2",
+				group: "standard",
+				accessLevel: "resident",
+				trialDays: 0,
+				isRecurring: false,
 			}),
 		).rejects.toThrow('Plan with name "Unique Plan" already exists');
 	});
@@ -262,6 +274,10 @@ describe("TG Paywall System", () => {
 			currency: "USD",
 			durationDays: 30,
 			channelId: "channel-1",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
 		});
 
 		// Create subscription
@@ -323,6 +339,10 @@ describe("TG Paywall System", () => {
 			currency: "USD",
 			durationDays: 30,
 			channelId: "channel-manual",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
 		});
 
 		const { subscriptionId } = await subscribeUserCommand({
@@ -349,5 +369,38 @@ describe("TG Paywall System", () => {
 			subscriptionId,
 		});
 		expect(updatedAccess?.status).toBe("revoked");
+	});
+
+	it("should handle duplicate payment confirmations idempotently", async () => {
+		const { planId } = await createPlanCommand({
+			name: "Idempotent Plan",
+			price: 20,
+			currency: "USD",
+			durationDays: 30,
+			channelId: "channel-idem",
+			group: "standard",
+			accessLevel: "resident",
+			trialDays: 0,
+			isRecurring: false,
+		});
+
+		const { subscriptionId } = await subscribeUserCommand({
+			userId: "idem-user",
+			planId,
+		});
+
+		const first = await confirmPaymentCommand({
+			subscriptionId,
+			externalPaymentId: "ext-1",
+		});
+		expect(first.success).toBe(true);
+		expect(first.alreadyActive).toBeUndefined();
+
+		const second = await confirmPaymentCommand({
+			subscriptionId,
+			externalPaymentId: "ext-1",
+		});
+		expect(second.success).toBe(true);
+		expect(second.alreadyActive).toBe(true);
 	});
 });

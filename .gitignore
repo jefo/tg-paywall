@@ -1,6 +1,9 @@
 # Dependencies
 node_modules/
 
+# Local git worktrees
+.worktrees/
+
 # Env & secrets
 .env
 .env.*
@@ -14,7 +17,6 @@ data/
 
 # Build output
 dist/
-.astro/
 *.tsbuildinfo
 
 # Logs

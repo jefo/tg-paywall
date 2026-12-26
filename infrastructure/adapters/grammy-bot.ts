@@ -13,10 +13,8 @@ import {
 	resetTemplateCommand,
 	PlanManagementFeature,
 } from "../../application";
+import { getConfig } from "../../config";
 
-/**
- * Типизация сессии
- */
 interface SessionData {
 	step:
 		| "idle"
@@ -37,24 +35,24 @@ interface SessionData {
 type MyContext = Context & SessionFlavor<SessionData>;
 
 export function createGrammyBot(token: string, adminId: number) {
+	const config = getConfig();
+	const appName = config.appName;
 	const bot = new Bot<MyContext>(token);
 
-	// Инициализация сессии
 	bot.use(
 		session({ initial: (): SessionData => ({ step: "idle", newPlan: {} }) }),
 	);
 
-	// --- Middleware для логирования ---
 	bot.use(async (ctx, next) => {
 		if (ctx.from) {
 			console.log(
-				`[GrammY] Update from ${ctx.from.username || ctx.from.id}: ${ctx.message?.text || ctx.callbackQuery?.data}`,
+				`[GrammY] Update from ${ctx.from.username || ctx.from.id}: ${ctx.message?.text || ctx.callbackQuery?.data || "event"}`,
 			);
 		}
 		await next();
 	});
 
-	// --- Команда /start ---
+	// --- /start (supports deep links ?start=<planId>) ---
 	bot.command("start", async (ctx) => {
 		const planId = ctx.match;
 
@@ -64,59 +62,62 @@ export function createGrammyBot(token: string, adminId: number) {
 
 			if (plan) {
 				const keyboard = new InlineKeyboard().text(
-					`💳 Оплатить ${plan.price} ${plan.currency}`,
+					`💳 Pay ${plan.price} ${plan.currency}`,
 					`pay_${plan.id}`,
 				);
 				return ctx.reply(
-					`🥇 <b>Вы выбрали формат: ${plan.name}</b>\n\n` +
-						`⏳ Период развития: ${plan.durationDays} дней\n` +
-						`💰 Инвестиция: ${plan.price} ${plan.currency}\n\n` +
-						`Нажмите кнопку ниже, чтобы начать онбординг в Акселератор:`,
+					`<b>${plan.name}</b>\n\n` +
+						`⏳ Duration: ${plan.durationDays} days\n` +
+						`💰 Price: ${plan.price} ${plan.currency}\n\n` +
+						`Click below to subscribe:`,
 					{ reply_markup: keyboard, parse_mode: "HTML" },
 				);
 			}
 		}
 
-		const tmaUrl = process.env.TMA_URL || "https://lvh.me:3000/tma"; // Fallback to https for validation
-		const keyboard = new InlineKeyboard()
-		  .webApp("💎 Premium Membership", tmaUrl)
-		  .row()
-		  .text("🚀 Участие (Legacy)", "list_tariffs")
-		  .text("📅 Мой статус", "my_sub");
+		const keyboard = new InlineKeyboard();
+		if (config.tmaUrl) {
+			keyboard.webApp("Open App", config.tmaUrl).row();
+		}
+		keyboard
+			.text("📦 Plans", "list_tariffs")
+			.text("📅 My Subscription", "my_sub");
+
 		await ctx.reply(
-			`👋 <b>Приветствую в Product Accelerator!</b>\n\n` +
-				`Я ваш персональный проводник в закрытое сообщество Product-менеджеров из BigTech. Здесь мы делимся кейсами, которые не попадают в Medium, и вакансиями, которых нет на рынке.\n\n` +
-				`<b>Готовы ускорить свой карьерный трек?</b>`,
+			`👋 <b>Welcome to ${appName}!</b>\n\n` +
+				`Choose a subscription plan to get instant access to the private channel.`,
 			{ reply_markup: keyboard, parse_mode: "HTML" },
 		);
 	});
 
-	// --- Просмотр форматов участия ---
+	// --- List plans ---
 	bot.callbackQuery("list_tariffs", async (ctx) => {
 		const plans = await listPlansQuery();
-		if (plans.length === 0)
-			return ctx.editMessageText("😔 Программы обучения временно недоступны.");
+		if (plans.length === 0) {
+			await ctx.answerCallbackQuery();
+			return ctx.editMessageText("No subscription plans are available yet.");
+		}
 
-		await ctx.editMessageText("📦 <b>Выберите подходящий формат участия:</b>", {
+		await ctx.editMessageText("📦 <b>Choose a plan:</b>", {
 			parse_mode: "HTML",
 		});
 
 		for (const plan of plans) {
 			const keyboard = new InlineKeyboard().text(
-				`💳 Оплатить ${plan.price} ${plan.currency}`,
+				`💳 Pay ${plan.price} ${plan.currency}`,
 				`pay_${plan.id}`,
 			);
 			await ctx.reply(
-				`🥇 <b>${plan.name}</b>\n` +
-					`⏳ Интенсивность: ${plan.durationDays} дней развития\n` +
-					`📢 Сообщество: BigTech Эксперты`,
+				`<b>${plan.name}</b>\n` +
+					`⏳ Duration: ${plan.durationDays} days\n` +
+					`💰 Price: ${plan.price} ${plan.currency}`,
 				{ reply_markup: keyboard, parse_mode: "HTML" },
 			);
 		}
 		await ctx.answerCallbackQuery();
 	});
 
-	// --- Обработка оплаты ---
+	// --- Initiate payment ---
 	bot.on("callback_query:data", async (ctx, next) => {
 		const data = ctx.callbackQuery.data;
 		if (!data.startsWith("pay_")) return next();
@@ -125,25 +126,53 @@ export function createGrammyBot(token: string, adminId: number) {
 		const userId = String(ctx.from.id);
 
 		try {
-			const { subscriptionId, paymentUrl } = await subscribeUserCommand({
-				userId,
-				planId,
-			});
+			const { paymentUrl } = await subscribeUserCommand({ userId, planId });
 			const keyboard = new InlineKeyboard().url(
-				"🔗 Перейти к подтверждению",
+				"🔗 Proceed to Payment",
 				paymentUrl,
 			);
 
 			await ctx.reply(
-				`✅ <b>Заявка на участие сформирована!</b>\n\n` +
-					`Для подтверждения вашего места в Акселераторе перейдите к оплате.\n` +
-					`После успешной транзакции система автоматически запустит ваш онбординг.`,
+				`✅ <b>Order created!</b>\n\n` +
+					`Complete the payment using the button below. Access will be granted automatically right after confirmation.`,
 				{ reply_markup: keyboard, parse_mode: "HTML" },
 			);
-
 			await ctx.answerCallbackQuery();
-		} catch (e: any) {
-			await ctx.reply(`❌ Ошибка: ${e.message}`);
+		} catch (e: unknown) {
+			const message = e instanceof Error ? e.message : String(e);
+			await ctx.reply(`❌ Error: ${message}`);
+			await ctx.answerCallbackQuery();
+		}
+	});
+
+	// --- Telegram Stars / Native Payments ---
+	bot.on("pre_checkout_query", async (ctx) => {
+		await ctx.answerPreCheckoutQuery(true);
+	});
+
+	bot.on("message:successful_payment", async (ctx) => {
+		const payment = ctx.message.successful_payment;
+		const subscriptionId = payment.invoice_payload;
+		try {
+			const result = await confirmPaymentCommand({
+				subscriptionId,
+				externalPaymentId: payment.telegram_payment_charge_id,
+			});
+			if (result.success && !result.alreadyActive && result.inviteLink) {
+				const message = await getFormattedMessageQuery("payment_confirmed", {
+					expiresAt: result.expiresAt?.toLocaleDateString() || "unknown",
+				});
+				await ctx.reply(message, {
+					parse_mode: "HTML",
+					reply_markup: new InlineKeyboard().url(
+						"➡ Request Channel Access",
+						result.inviteLink,
+					),
+				});
+			}
+		} catch (e: unknown) {
+			const message = e instanceof Error ? e.message : String(e);
+			console.error(`[GrammY] successful_payment failed: ${message}`);
 		}
 	});
 
@@ -154,22 +183,34 @@ export function createGrammyBot(token: string, adminId: number) {
 
 		try {
 			if (await checkAccessQuery({ userId, resourceId })) {
-				await ctx.approveChatJoinRequest();
+				await ctx.approveChatJoinRequest(ctx.from.id);
+				const status = await findSubscriptionByUserIdQuery({ userId });
+				const durationDays =
+					status?.subscription?.expiresAt
+						? Math.max(
+								1,
+								Math.ceil(
+									(status.subscription.expiresAt.getTime() - Date.now()) /
+										(1000 * 60 * 60 * 24),
+								),
+							)
+						: 30;
 				const message = await getFormattedMessageQuery("join_success", {
-					durationDays: 30,
+					durationDays,
 				});
 				await bot.api.sendMessage(userId, message, { parse_mode: "HTML" });
 			} else {
-				await ctx.declineChatJoinRequest();
+				await ctx.declineChatJoinRequest(ctx.from.id);
 				const message = await getFormattedMessageQuery("join_declined");
 				await bot.api.sendMessage(userId, message, { parse_mode: "HTML" });
 			}
-		} catch (e: any) {
-			console.error(`[GrammY] Error in chat_join_request: ${e.message}`);
+		} catch (e: unknown) {
+			const message = e instanceof Error ? e.message : String(e);
+			console.error(`[GrammY] Error in chat_join_request: ${message}`);
 		}
 	});
 
-	// --- Мой статус ---
+	// --- My Subscription ---
 	bot.callbackQuery("my_sub", async (ctx) => {
 		const userId = String(ctx.from.id);
 		const status = await findSubscriptionByUserIdQuery({ userId });
@@ -179,11 +220,12 @@ export function createGrammyBot(token: string, adminId: number) {
 			!status.subscription ||
 			status.subscription.status !== "active"
 		) {
+			await ctx.answerCallbackQuery();
 			return ctx.editMessageText(
-				"📅 <b>Ваш статус участия</b>\n\nСтатус: ❌ Доступ не активен",
+				"📅 <b>Your Subscription</b>\n\nStatus: ❌ Inactive",
 				{
 					reply_markup: new InlineKeyboard().text(
-						"🚀 Выбрать формат участия",
+						"📦 Choose a Plan",
 						"list_tariffs",
 					),
 					parse_mode: "HTML",
@@ -193,44 +235,61 @@ export function createGrammyBot(token: string, adminId: number) {
 
 		const sub = status.subscription;
 		await ctx.editMessageText(
-			`📅 <b>Ваш статус участия</b>\n\n` +
-				`Статус: ✅ Активен\n` +
-				`🔑 Сообщество: BigTech Accelerator\n` +
-				`⏳ Доступен до: ${sub.expiresAt?.toLocaleDateString()}`,
+			`📅 <b>Your Subscription</b>\n\n` +
+				`Status: ✅ Active\n` +
+				`⏳ Expires: ${sub.expiresAt?.toLocaleDateString()}`,
 			{ parse_mode: "HTML" },
 		);
 		await ctx.answerCallbackQuery();
 	});
 
-	// --- АДМИНКА ---
-	bot.command("admin", async (ctx) => {
-		if (ctx.from?.id !== adminId) return ctx.reply("❌ Доступ запрещен.");
+	// --- Admin Panel ---
+	const showAdminMenu = async (ctx: MyContext) => {
 		const keyboard = new InlineKeyboard()
-			.text("➕ Создать продукт", "admin_create_plan")
-			.text("👥 Резиденты", "admin_list_subscribers")
+			.text("➕ Create Plan", "admin_create_plan")
+			.text("👥 Subscribers", "admin_list_subscribers")
 			.row()
-			.text("📋 Линейка продуктов", "admin_list_plans")
-			.text("📝 Тексты онбординга", "admin_tpl_menu");
+			.text("📋 Plans", "admin_list_plans")
+			.text("📝 Templates", "admin_tpl_menu");
 
-		await ctx.reply("⚙ <b>Управление Акселератором</b>", {
+		await ctx.reply(`⚙ <b>${appName} — Admin</b>`, {
 			reply_markup: keyboard,
 			parse_mode: "HTML",
 		});
+	};
+
+	bot.command("admin", async (ctx) => {
+		if (ctx.from?.id !== adminId) return ctx.reply("❌ Access denied.");
+		await showAdminMenu(ctx);
+	});
+
+	bot.callbackQuery("admin", async (ctx) => {
+		if (ctx.from?.id !== adminId) return;
+		await ctx.answerCallbackQuery();
+		await showAdminMenu(ctx);
+	});
+
+	bot.callbackQuery("admin_create_plan", async (ctx) => {
+		if (ctx.from?.id !== adminId) return;
+		ctx.session.newPlan = {};
+		ctx.session.step = "awaiting_plan_name";
+		await ctx.reply("Step 1/4: Enter the plan name:");
+		await ctx.answerCallbackQuery();
 	});
 
 	bot.callbackQuery("admin_tpl_menu", async (ctx) => {
 		if (ctx.from?.id !== adminId) return;
 		const keyboard = new InlineKeyboard()
-			.text("💳 Оплата подтверждена", "edit_tpl_payment_confirmed")
+			.text("💳 Payment Confirmed", "edit_tpl_payment_confirmed")
 			.row()
-			.text("🚀 Успешный онбординг", "edit_tpl_join_success")
+			.text("✅ Join Approved", "edit_tpl_join_success")
 			.row()
-			.text("❌ Отказ в доступе", "edit_tpl_join_declined")
+			.text("❌ Join Declined", "edit_tpl_join_declined")
 			.row()
-			.text("⬅ Назад", "admin");
+			.text("⬅ Back", "admin");
 
 		await ctx.editMessageText(
-			"📝 <b>Настройка текстов онбординга</b>\n\nВыберите этап для изменения:",
+			"📝 <b>Message Templates</b>\n\nSelect a template to edit:",
 			{ reply_markup: keyboard, parse_mode: "HTML" },
 		);
 		await ctx.answerCallbackQuery();
@@ -245,16 +304,15 @@ export function createGrammyBot(token: string, adminId: number) {
 		ctx.session.editingTemplateKey = key;
 		ctx.session.step = "awaiting_template_content";
 
-		const currentText = await getFormattedMessageQuery(key as any);
+		const currentText = await getFormattedMessageQuery(key as "payment_confirmed" | "join_success" | "join_declined");
 		const keyboard = new InlineKeyboard()
-			.text("🔄 Сбросить", `reset_tpl_${key}`)
-			.text("❌ Отмена", "admin_tpl_menu");
+			.text("🔄 Reset to Default", `reset_tpl_${key}`)
+			.text("❌ Cancel", "admin_tpl_menu");
 
 		await ctx.editMessageText(
-			`📝 <b>Редактирование этапа:</b> <code>${key}</code>\n\n` +
-				`<b>Текущий текст:</b>\n---\n${currentText}\n---\n\n` +
-				`📥 <b>Инструкция:</b>\n1. Скопируйте текст.\n2. Отредактируйте (сохраняя {{переменные}}).\n3. Пришлите ответ.\n\n` +
-				`<i>HTML: &lt;b&gt;, &lt;i&gt;, &lt;code&gt;.</i>`,
+			`📝 <b>Editing template:</b> <code>${key}</code>\n\n` +
+				`<b>Current text:</b>\n---\n${currentText}\n---\n\n` +
+				`Send the updated message (keep {{placeholders}} intact).`,
 			{ reply_markup: keyboard, parse_mode: "HTML" },
 		);
 		await ctx.answerCallbackQuery();
@@ -268,7 +326,7 @@ export function createGrammyBot(token: string, adminId: number) {
 		const key = data.replace("reset_tpl_", "");
 		await resetTemplateCommand({ key });
 		ctx.session.step = "idle";
-		await ctx.reply(`✅ Этап <code>${key}</code> сброшен до стандарта.`, {
+		await ctx.reply(`✅ Template <code>${key}</code> reset to default.`, {
 			parse_mode: "HTML",
 		});
 		await ctx.answerCallbackQuery();
@@ -277,14 +335,17 @@ export function createGrammyBot(token: string, adminId: number) {
 	bot.callbackQuery("admin_list_plans", async (ctx) => {
 		if (ctx.from?.id !== adminId) return;
 		const plans = await listPlansQuery();
-		if (plans.length === 0) return ctx.reply("Продукты еще не созданы.");
+		if (plans.length === 0) {
+			await ctx.answerCallbackQuery();
+			return ctx.reply("No plans created yet.");
+		}
 
 		const botInfo = await bot.api.getMe();
-		let message = "📋 <b>Линейка образовательных продуктов:</b>\n\n";
-		plans.forEach((p) => {
+		let message = "📋 <b>Plans:</b>\n\n";
+		for (const p of plans) {
 			const deepLink = `https://t.me/${botInfo.username}?start=${p.id}`;
-			message += `• <b>${p.name}</b>\n💰 Инвестиция: ${p.price} RUB | ⏳ ${p.durationDays} дн.\n🔗 <code>${deepLink}</code> \n\n`;
-		});
+			message += `• <b>${p.name}</b>\n💰 ${p.price} ${p.currency} | ⏳ ${p.durationDays}d\n🔗 <code>${deepLink}</code>\n\n`;
+		}
 		await ctx.reply(message, { parse_mode: "HTML" });
 		await ctx.answerCallbackQuery();
 	});
@@ -292,18 +353,21 @@ export function createGrammyBot(token: string, adminId: number) {
 	bot.callbackQuery("admin_list_subscribers", async (ctx) => {
 		if (ctx.from?.id !== adminId) return;
 		const subs = await listActiveSubscriptionsQuery();
-		if (subs.length === 0) return ctx.reply("Активных резидентов пока нет.");
+		if (subs.length === 0) {
+			await ctx.answerCallbackQuery();
+			return ctx.reply("No active subscribers yet.");
+		}
 
-		await ctx.reply(`👥 <b>Резиденты акселератора (${subs.length}):</b>`, {
+		await ctx.reply(`👥 <b>Active subscribers (${subs.length}):</b>`, {
 			parse_mode: "HTML",
 		});
 		for (const sub of subs) {
 			const keyboard = new InlineKeyboard().text(
-				"❌ Исключить из клуба",
+				"❌ Revoke Access",
 				`admin_revoke_${sub.userId}_${sub.id}`,
 			);
 			await ctx.reply(
-				`👤 Resident ID: ${sub.userId}\n💳 Продукт ID: ${sub.planId}\n⏳ Доступ до: ${sub.expiresAt?.toLocaleDateString()}`,
+				`👤 User ID: ${sub.userId}\n💳 Plan ID: ${sub.planId}\n⏳ Expires: ${sub.expiresAt?.toLocaleDateString()}`,
 				{ reply_markup: keyboard, parse_mode: "HTML" },
 			);
 		}
@@ -317,10 +381,12 @@ export function createGrammyBot(token: string, adminId: number) {
 		const [, , userId, subscriptionId] = data.split("_");
 		try {
 			await revokeAccessCommand({ userId, subscriptionId });
-			await ctx.reply(`✅ Резидент ${userId} успешно исключен из клуба.`);
+			await ctx.reply(`✅ Access revoked for user ${userId}.`);
 			await ctx.answerCallbackQuery();
-		} catch (e: any) {
-			await ctx.reply(`❌ Ошибка при исключении: ${e.message}`);
+		} catch (e: unknown) {
+			const message = e instanceof Error ? e.message : String(e);
+			await ctx.reply(`❌ Error revoking access: ${message}`);
+			await ctx.answerCallbackQuery();
 		}
 	});
 
@@ -332,59 +398,62 @@ export function createGrammyBot(token: string, adminId: number) {
 			await updateTemplateCommand({ key, content: ctx.message.text });
 			ctx.session.step = "idle";
 			ctx.session.editingTemplateKey = undefined;
-			await ctx.reply(`✅ <b>Текст онбординга обновлен!</b>`, {
-				parse_mode: "HTML",
-			});
+			await ctx.reply("✅ <b>Template updated!</b>", { parse_mode: "HTML" });
 			return;
 		}
 
 		switch (ctx.session.step) {
 			case "awaiting_plan_name":
-				ctx.session.newPlan.name = ctx.message.text;
+				ctx.session.newPlan.name = ctx.message.text.trim();
 				ctx.session.step = "awaiting_plan_price";
-				await ctx.reply("Шаг 2/4: Укажите размер инвестиции в RUB:");
+				await ctx.reply(
+					`Step 2/4: Enter the price in ${config.defaultCurrency}:`,
+				);
 				break;
-			case "awaiting_plan_price":
-				const price = parseInt(ctx.message.text);
-				if (isNaN(price)) return ctx.reply("Пожалуйста, введите число.");
+			case "awaiting_plan_price": {
+				const price = Number.parseFloat(ctx.message.text);
+				if (!Number.isFinite(price) || price <= 0) {
+					return ctx.reply("Please enter a positive number.");
+				}
 				ctx.session.newPlan.price = price;
 				ctx.session.step = "awaiting_plan_duration";
-				await ctx.reply("Шаг 3/4: Укажите период участия (в днях):");
+				await ctx.reply("Step 3/4: Enter the duration in days:");
 				break;
-			case "awaiting_plan_duration":
-				const duration = parseInt(ctx.message.text);
-				if (isNaN(duration)) return ctx.reply("Пожалуйста, введите число.");
+			}
+			case "awaiting_plan_duration": {
+				const duration = Number.parseInt(ctx.message.text, 10);
+				if (!Number.isFinite(duration) || duration <= 0) {
+					return ctx.reply("Please enter a positive integer.");
+				}
 				ctx.session.newPlan.duration = duration;
 				ctx.session.step = "awaiting_plan_channel";
-				await ctx.reply("Шаг 4/4: Введите ID закрытого сообщества:");
+				await ctx.reply(
+					"Step 4/4: Enter the private channel/group ID (e.g. -1001234567890):",
+				);
 				break;
-			case "awaiting_plan_channel":
-				ctx.session.newPlan.channelId = ctx.message.text;
+			}
+			case "awaiting_plan_channel": {
+				ctx.session.newPlan.channelId = ctx.message.text.trim();
 				const result = await createPlanCommand({
 					name: ctx.session.newPlan.name!,
 					price: ctx.session.newPlan.price!,
-					currency: "RUB",
+					currency: config.defaultCurrency,
 					durationDays: ctx.session.newPlan.duration!,
 					channelId: ctx.session.newPlan.channelId!,
+					group: "standard",
+					accessLevel: "resident",
+					trialDays: 0,
+					isRecurring: false,
 				});
 				const botInfo = await bot.api.getMe();
 				const deepLink = `https://t.me/${botInfo.username}?start=${result.planId}`;
 				ctx.session.step = "idle";
 				await ctx.reply(
-					`✅ <b>Продукт "${ctx.session.newPlan.name}" успешно запущен!</b>\n🔗 Прямая ссылка: <code>${deepLink}</code>`,
+					`✅ <b>Plan "${ctx.session.newPlan.name}" created!</b>\n🔗 Direct link: <code>${deepLink}</code>`,
 					{ parse_mode: "HTML" },
 				);
-				await ctx.reply(
-					`🚀 <b>Готовый пост для привлечения:</b>\n\n<b>Открыт набор в Product Accelerator!</b>\n\nПрограмма "${ctx.session.newPlan.name}" даст вам доступ к сообществу на ${ctx.session.newPlan.duration} дней.\n💰 Инвестиция: ${ctx.session.newPlan.price} RUB`,
-					{
-						reply_markup: new InlineKeyboard().url(
-							"💳 Оформить участие",
-							deepLink,
-						),
-						parse_mode: "HTML",
-					},
-				);
 				break;
+			}
 		}
 	});
 

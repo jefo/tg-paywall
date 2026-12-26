@@ -1,11 +1,11 @@
 /**
  * TG Paywall: Composition Root
  *
- * Uses Yandex Managed PostgreSQL for cloud deployment.
- * For local development, set DATABASE_TYPE=sqlite and DATABASE_URL=file:./paywall.sqlite
+ * Defaults to local SQLite for zero-config startup.
+ * Set DATABASE_TYPE=postgres and DATABASE_URL=... for production PostgreSQL.
  */
 
-import { defineCore } from '@sotajs/core';
+import { defineCore } from "@sotajs/core";
 import {
 	PlanManagementFeature,
 	SubscriptionFeature,
@@ -23,6 +23,7 @@ import {
 	SqliteSubscriptionAdapter,
 	SqliteTemplateAdapter,
 	MockPaymentAdapter,
+	TelegramNativePaymentAdapter,
 	YookassaPaymentAdapter,
 	RobokassaPaymentAdapter,
 	ProdamusPaymentAdapter,
@@ -30,11 +31,9 @@ import {
 	RealTelegramAdapter,
 	ConsoleLoggerAdapter,
 } from "./infrastructure";
+import { getConfig } from "./config";
 
-// Если включена симуляция сети - перехватываем fetch
-if (process.env.MOCK_NETWORK === "true") {
-	// setupNetworkInterceptor();
-}
+const config = getConfig();
 
 export const core = defineCore({
 	plans: PlanManagementFeature,
@@ -46,61 +45,68 @@ export const core = defineCore({
 	deployment: DeploymentFeature,
 });
 
-/**
- * Validate database configuration
- */
-const databaseType = process.env.DATABASE_TYPE || "postgres";
-console.log(`[COMPOSITION] Detected DATABASE_TYPE: ${databaseType}`);
-const databaseUrl = process.env.DATABASE_URL;
-
-if (databaseType === "postgres" && !databaseUrl) {
-	console.warn("⚠️  DATABASE_URL not set. Running in stateless mode.");
-}
-
-/**
- * Payment adapter selection: no wrapper class needed, just return an instance.
- */
 function createPaymentAdapter() {
-	const provider = process.env.PAYMENT_PROVIDER || "mock";
+	switch (config.paymentProvider) {
+		case "telegram_stars":
+			if (!config.botToken) {
+				throw new Error("BOT_TOKEN is required for PAYMENT_PROVIDER=telegram_stars");
+			}
+			return new TelegramNativePaymentAdapter(config.botToken, "", {
+				productName: config.appName,
+			});
 
-	if (provider === "yookassa") {
-		console.log("[DI] Binding YookassaPaymentAdapter");
-		return new YookassaPaymentAdapter(
-			process.env.YOOKASSA_SHOP_ID || "test_123",
-			process.env.YOOKASSA_SECRET_KEY || "test_key",
-		);
+		case "yookassa":
+			if (!config.yookassaShopId || !config.yookassaSecretKey) {
+				throw new Error(
+					"YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY are required for PAYMENT_PROVIDER=yookassa",
+				);
+			}
+			return new YookassaPaymentAdapter(
+				config.yookassaShopId,
+				config.yookassaSecretKey,
+				{ productName: config.appName, returnUrl: config.returnUrl },
+			);
+
+		case "robokassa":
+			if (!config.robokassaLogin || !config.robokassaPass1) {
+				throw new Error(
+					"ROBOKASSA_LOGIN and ROBOKASSA_PASS1 are required for PAYMENT_PROVIDER=robokassa",
+				);
+			}
+			return new RobokassaPaymentAdapter(
+				config.robokassaLogin,
+				config.robokassaPass1,
+				{ productName: config.appName, isTest: config.robokassaIsTest },
+			);
+
+		case "prodamus":
+			if (!config.prodamusShopId || !config.prodamusSecret) {
+				throw new Error(
+					"PRODAMUS_SHOP_ID and PRODAMUS_SECRET are required for PAYMENT_PROVIDER=prodamus",
+				);
+			}
+			return new ProdamusPaymentAdapter(
+				config.prodamusShopId,
+				config.prodamusSecret,
+				{ productName: config.appName },
+			);
+
+		case "stripe":
+			if (!config.stripeSecretKey) {
+				throw new Error(
+					"STRIPE_SECRET_KEY is required for PAYMENT_PROVIDER=stripe",
+				);
+			}
+			return new StripePaymentAdapter(config.stripeSecretKey, {
+				productName: config.appName,
+				successUrl: config.returnUrl,
+			});
+
+		default:
+			return new MockPaymentAdapter();
 	}
-
-	if (provider === "robokassa") {
-		console.log("[DI] Binding RobokassaPaymentAdapter");
-		return new RobokassaPaymentAdapter(
-			process.env.ROBOKASSA_LOGIN || "test_login",
-			process.env.ROBOKASSA_PASS1 || "test_pass1",
-		);
-	}
-
-	if (provider === "prodamus") {
-		console.log("[DI] Binding ProdamusPaymentAdapter");
-		return new ProdamusPaymentAdapter(
-			process.env.PRODAMUS_SHOP_ID || "demo",
-			process.env.PRODAMUS_SECRET || "secret",
-		);
-	}
-
-	if (provider === "stripe") {
-		console.log("[DI] Binding StripePaymentAdapter");
-		return new StripePaymentAdapter(
-			process.env.STRIPE_SECRET_KEY || "sk_test_123",
-		);
-	}
-
-	console.log("[DI] Binding MockPaymentAdapter");
-	return new MockPaymentAdapter();
 }
 
-/**
- * Deployment adapter stub for local dev.
- */
 class StubDeploymentAdapter {
 	async deploy(input: { name: string }): Promise<{
 		success: true;
@@ -110,34 +116,34 @@ class StubDeploymentAdapter {
 		console.log("[STUB] Deploy called for:", input.name);
 		return {
 			success: true,
-			url: "https://stub.cloud.yandex.net/test",
+			url: "https://stub.local/test",
 			functionId: "test-id",
 		};
 	}
 }
 
-// Bind adapters to features in one declarative call.
+const useSqlite = config.databaseType === "sqlite";
+
 core.bind({
-	plans:
-		databaseType === "sqlite" ? SqlitePlanAdapter : YandexPostgresPlanAdapter,
-	subscriptions:
-		databaseType === "sqlite"
-			? SqliteSubscriptionAdapter
-			: YandexPostgresSubscriptionAdapter,
-	messaging:
-		databaseType === "sqlite"
-			? SqliteTemplateAdapter
-			: YandexPostgresTemplateAdapter,
+	plans: useSqlite
+		? new SqlitePlanAdapter(config.sqlitePath)
+		: YandexPostgresPlanAdapter,
+	subscriptions: useSqlite
+		? new SqliteSubscriptionAdapter(config.sqlitePath)
+		: YandexPostgresSubscriptionAdapter,
+	messaging: useSqlite
+		? new SqliteTemplateAdapter(config.sqlitePath)
+		: YandexPostgresTemplateAdapter,
 	payment: createPaymentAdapter(),
-	telegram: new RealTelegramAdapter(process.env.BOT_TOKEN || "demo_token"),
+	telegram: new RealTelegramAdapter(config.botToken || "demo_token"),
 	logging: ConsoleLoggerAdapter,
 	deployment: StubDeploymentAdapter,
 });
 
 core.validate();
 
-console.log("[CORE] Features bound successfully");
+console.log(`[CORE] ${config.appName} initialized`);
 console.log(
-	`   Database: ${databaseType}${databaseUrl ? ` (${databaseUrl.split("@").pop()})` : " (local file)"}`,
+	`   Database: ${config.databaseType} (${useSqlite ? config.sqlitePath : config.databaseUrl?.split("@").pop() || "missing DATABASE_URL"})`,
 );
-console.log(`   Payment Provider: ${process.env.PAYMENT_PROVIDER || "mock"}`);
+console.log(`   Payment Provider: ${config.paymentProvider}`);

@@ -98,8 +98,8 @@ export const Subscription = createAggregate({
 		},
 	},
 	computed: {
-		isActive: (props) => props.status === "active",
-		isExpired: (props, now = new Date()) => {
+		isActive: (props: SubscriptionProps) => props.status === "active",
+		isExpired: (props: SubscriptionProps, now: Date = new Date()) => {
 			if (!props.expiresAt) return false;
 			return props.status === "active" && now > props.expiresAt;
 		},

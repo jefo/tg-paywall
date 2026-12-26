@@ -1,59 +1,76 @@
-import { FeaturePorts } from '@sotajs/core';
+import { FeaturePorts } from "@sotajs/core";
 import { PaymentFeature } from "../../application/features/payment.feature";
 
-export class YookassaPaymentAdapter implements FeaturePorts<typeof PaymentFeature> {
-  private shopId: string;
-  private secretKey: string;
+export interface YookassaAdapterOptions {
+	productName?: string;
+	returnUrl?: string;
+}
 
-  constructor(shopId: string, secretKey: string) {
-    this.shopId = shopId;
-    this.secretKey = secretKey;
-  }
+export class YookassaPaymentAdapter
+	implements FeaturePorts<typeof PaymentFeature>
+{
+	private shopId: string;
+	private secretKey: string;
+	private productName: string;
+	private returnUrl: string;
 
-  private get authHeader() {
-    return `Basic ${Buffer.from(`${this.shopId}:${this.secretKey}`).toString("base64")}`;
-  }
+	constructor(
+		shopId: string,
+		secretKey: string,
+		options: YookassaAdapterOptions = {},
+	) {
+		this.shopId = shopId;
+		this.secretKey = secretKey;
+		this.productName = options.productName || "Subscription Access";
+		this.returnUrl = options.returnUrl || "https://t.me/";
+	}
 
-  async paymentProvider(input: {
-    subscriptionId: string;
-    amount: number;
-    currency: string;
-  }): Promise<{ paymentUrl: string; externalId: string }> {
-    console.log(`[YOOKASSA] Creating real payment for sub: ${input.subscriptionId}`);
+	private get authHeader() {
+		return `Basic ${Buffer.from(`${this.shopId}:${this.secretKey}`).toString("base64")}`;
+	}
 
-    const response = await fetch("https://api.yookassa.ru/v3/payments", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": this.authHeader,
-        "Idempotence-Key": input.subscriptionId, // Используем subId как ключ идемпотентности
-      },
-      body: JSON.stringify({
-        amount: {
-          value: input.amount.toFixed(2),
-          currency: input.currency,
-        },
-        confirmation: {
-          type: "redirect",
-          return_url: `https://t.me/your_bot_username`, // Замените на юзернейм вашего бота
-        },
-        capture: true,
-        description: `Оплата участия в Product Accelerator (Sub: ${input.subscriptionId})`,
-        metadata: {
-          subscriptionId: input.subscriptionId,
-        },
-      }),
-    });
+	async paymentProvider(input: {
+		subscriptionId: string;
+		amount: number;
+		currency: string;
+	}): Promise<{ paymentUrl: string; externalId: string }> {
+		const response = await fetch("https://api.yookassa.ru/v3/payments", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: this.authHeader,
+				"Idempotence-Key": input.subscriptionId,
+			},
+			body: JSON.stringify({
+				amount: {
+					value: input.amount.toFixed(2),
+					currency: input.currency,
+				},
+				confirmation: {
+					type: "redirect",
+					return_url: this.returnUrl,
+				},
+				capture: true,
+				description: `${this.productName} (${input.subscriptionId})`,
+				metadata: {
+					subscriptionId: input.subscriptionId,
+				},
+			}),
+		});
 
-    const data = await response.json();
+		const data = (await response.json()) as {
+			id?: string;
+			description?: string;
+			confirmation?: { confirmation_url?: string };
+		};
 
-    if (!response.ok) {
-      throw new Error(`Yookassa Error: ${data.description || "Unknown error"}`);
-    }
+		if (!response.ok || !data.id || !data.confirmation?.confirmation_url) {
+			throw new Error(`YooKassa Error: ${data.description || "Unknown error"}`);
+		}
 
-    return {
-      paymentUrl: data.confirmation.confirmation_url,
-      externalId: data.id,
-    };
-  }
+		return {
+			paymentUrl: data.confirmation.confirmation_url,
+			externalId: data.id,
+		};
+	}
 }

@@ -1,52 +1,60 @@
-import { FeaturePorts } from '@sotajs/core';
-import { PaymentFeature } from "../../application/features/payment.feature";
 import { createHmac } from "crypto";
+import { FeaturePorts } from "@sotajs/core";
+import { PaymentFeature } from "../../application/features/payment.feature";
 
-export class ProdamusPaymentAdapter implements FeaturePorts<typeof PaymentFeature> {
-  private shopId: string; // Напр. "myshop" из myshop.payform.ru
-  private secret: string;
+export interface ProdamusAdapterOptions {
+	productName?: string;
+}
 
-  constructor(shopId: string, secret: string) {
-    this.shopId = shopId;
-    this.secret = secret;
-  }
+export class ProdamusPaymentAdapter
+	implements FeaturePorts<typeof PaymentFeature>
+{
+	private shopId: string;
+	private secret: string;
+	private productName: string;
 
-  async paymentProvider(input: {
-    subscriptionId: string;
-    amount: number;
-    currency: string;
-  }): Promise<{ paymentUrl: string; externalId: string }> {
-    console.log(`[PRODAMUS] Creating payment for sub: ${input.subscriptionId}`);
+	constructor(
+		shopId: string,
+		secret: string,
+		options: ProdamusAdapterOptions = {},
+	) {
+		this.shopId = shopId;
+		this.secret = secret;
+		this.productName = options.productName || "Subscription Access";
+	}
 
-    // Prodamus требует специфический набор полей для формирования ссылки
-    const params: any = {
-      do: "pay",
-      out_sum: input.amount.toFixed(2),
-      order_id: input.subscriptionId,
-      products: [
-        {
-          name: `Доступ в Product Accelerator`,
-          sku: "sub_access",
-          price: input.amount.toFixed(2),
-          quantity: 1
-        }
-      ],
-      // Кастомное поле для вебхука
-      sys: "sotajs_paywall",
-      subscriptionId: input.subscriptionId
-    };
+	async paymentProvider(input: {
+		subscriptionId: string;
+		amount: number;
+		currency: string;
+	}): Promise<{ paymentUrl: string; externalId: string }> {
+		const price = input.amount.toFixed(2);
+		const fields: Record<string, string> = {
+			do: "pay",
+			order_id: input.subscriptionId,
+			out_sum: price,
+			"products[0][name]": this.productName,
+			"products[0][price]": price,
+			"products[0][quantity]": "1",
+			"products[0][sku]": "sub_access",
+			sys: "tg_paywall",
+			subscriptionId: input.subscriptionId,
+		};
 
-    // В реальности здесь формируется ссылка на форму оплаты
-    // Для демо мы просто генерируем URL. Prodamus часто использует GET-параметры.
-    const query = new URLSearchParams({
-      ...params,
-      // Тут могла бы быть подпись, если бы мы слали POST, 
-      // но чаще используется редирект на https://shop.payform.ru/...
-    });
+		// Deterministic sorted signature per Prodamus HMAC-SHA256 convention.
+		const canonical = Object.keys(fields)
+			.sort()
+			.map((k) => `${k}=${fields[k]}`)
+			.join("&");
+		const signature = createHmac("sha256", this.secret)
+			.update(canonical)
+			.digest("hex");
 
-    return {
-      paymentUrl: `https://${this.shopId}.payform.ru?${query.toString()}`,
-      externalId: input.subscriptionId,
-    };
-  }
+		const query = new URLSearchParams({ ...fields, signature });
+
+		return {
+			paymentUrl: `https://${this.shopId}.payform.ru/?${query.toString()}`,
+			externalId: input.subscriptionId,
+		};
+	}
 }
