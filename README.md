@@ -39,6 +39,14 @@ curl http://localhost:4000/health
 
 See [docs/CLIENT_HANDOVER.md](docs/CLIENT_HANDOVER.md) for the complete freelancer deployment and handover checklist, [INVARIANTS.md](INVARIANTS.md) for our business-invariant release gate, and [docs/USE_CASES_AND_CJM.md](docs/USE_CASES_AND_CJM.md) for CJM and feature parity vs. analogous services.
 
+## Vibe-Code Your Own Bot (AI-Ready)
+
+This repo is built to be customized safely with **Claude Code, Cursor, Codex, or Antigravity** — without turning into AI spaghetti:
+
+1. Clone the repo and open it in your AI coding tool (it reads [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) automatically).
+2. Pick a ready-made prompt from [docs/AI_PROMPTS.md](docs/AI_PROMPTS.md) (brand & translate, add CryptoBot/Tribute, add promo codes, CRM webhook, CSV export).
+3. Run `bun run typecheck && bun test` (~90 ms) — the domain boundaries and invariant tests immediately catch any broken payment or access logic.
+
 ## Features
 
 - **White-label by default** — configure `APP_NAME`, `DEFAULT_CURRENCY`, `PAYMENT_RETURN_URL`, and live `/admin` message templates without editing code.
