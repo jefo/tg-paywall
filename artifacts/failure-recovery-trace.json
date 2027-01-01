@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "scenario": "payment-telegram-recovery",
-  "sourceCommit": "c1c4d0a",
+  "sourceCommit": "24b1e8a",
   "generatedBy": "e2e.integration.test.ts",
   "steps": [
     {
