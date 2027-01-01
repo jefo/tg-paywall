@@ -1,7 +1,17 @@
 import { z } from "zod";
-import { Membership, Plan, DeliveryJob } from "../../domain";
-import { runInTransaction } from "../features/unit-of-work.feature";
+import {
+	Plan,
+	provisionMembershipForPlan,
+	createIssueInviteJob,
+} from "../../domain";
+import {
+	TransactionFeature,
+	runInTransaction,
+} from "../features/transaction.feature";
 import { getCurrentTime } from "../features/clock.feature";
+import { PlanManagementFeature } from "../features/plan-management.feature";
+import { MembershipFeature } from "../features/membership.feature";
+import { DeliveryOutboxFeature } from "../features/delivery-outbox.feature";
 import { LoggingFeature } from "../features/logging.feature";
 
 const GrantManualAccessInputSchema = z.object({
@@ -13,23 +23,29 @@ const GrantManualAccessInputSchema = z.object({
 	reissueInvites: z.boolean().default(false),
 });
 
-export type GrantManualAccessInput = z.input<typeof GrantManualAccessInputSchema>;
+export type GrantManualAccessInput = z.input<
+	typeof GrantManualAccessInputSchema
+>;
 
-/**
- * Command: Grant free/VIP access or extend an existing membership directly,
- * without creating any fake PaymentOrder or PaymentTransaction.
- * Records full manual audit metadata (source=manual, actorId, reason, dates)
- * and enqueues invite delivery through the same Transactional Outbox.
- */
 export const grantManualAccessCommand = async (
 	rawInput: GrantManualAccessInput,
 ) => {
 	const input = GrantManualAccessInputSchema.parse(rawInput);
+	const { lockUserResource } = TransactionFeature.use();
+	const { findPlanById } = PlanManagementFeature.use();
+	const {
+		findMembershipByUserAndPlan,
+		saveMembership,
+		updateMembership,
+		appendMembershipAudit,
+	} = MembershipFeature.use();
+	const { enqueueDeliveryJobIfNew, appendDeliveryJobAudit } =
+		DeliveryOutboxFeature.use();
 	const { logger } = LoggingFeature.use();
 
-	const result = await runInTransaction(async (tx) => {
+	const result = await runInTransaction(async () => {
 		const now = await getCurrentTime();
-		const planData = await tx.plans.findPlanById(input.planId);
+		const planData = await findPlanById({ id: input.planId });
 		if (!planData) throw new Error("Plan not found");
 		const plan = Plan.create(planData);
 		const days = input.durationDays ?? plan.props.durationDays;
@@ -38,95 +54,69 @@ export const grantManualAccessCommand = async (
 			a.id.localeCompare(b.id),
 		);
 		for (const resource of sortedResources) {
-			await tx.lockUserResource(input.userId, resource.id);
+			await lockUserResource({ userId: input.userId, resourceId: resource.id });
 		}
 
-		const existingData = await tx.memberships.findMembershipByUserAndPlan(
-			input.userId,
-			input.planId,
-		);
+		const existingData = await findMembershipByUserAndPlan({
+			userId: input.userId,
+			planId: input.planId,
+		});
+		const provisioned = provisionMembershipForPlan({
+			existing: existingData,
+			userId: input.userId,
+			planId: plan.id,
+			planVersion: plan.props.version,
+			resources: plan.props.resources,
+			durationDays: days,
+			now,
+		});
 
-		let membership: Membership;
-		let wasActive = false;
-		let previousValidUntil: Date | undefined;
-
-		if (existingData) {
-			wasActive = existingData.status === "active";
-			previousValidUntil = existingData.validUntil;
-			membership = Membership.create(existingData);
-			membership.actions.extend(days, {
-				resources: plan.props.resources,
-				planVersion: plan.props.version,
-				now,
-			});
-			await tx.memberships.updateMembership(membership.props);
+		if (provisioned.isNew) {
+			await saveMembership({ membership: provisioned.membership.props });
 		} else {
-			membership = Membership.create({
-				id: crypto.randomUUID(),
-				userId: input.userId,
-				planId: plan.id,
-				planVersion: plan.props.version,
-				resources: plan.props.resources.map((r) => ({ ...r })),
-				status: "active",
-				validUntil: now,
-				createdAt: now,
-				updatedAt: now,
-			});
-			membership.actions.extend(days, {
-				resources: plan.props.resources,
-				planVersion: plan.props.version,
-				now,
-			});
-			await tx.memberships.saveMembership(membership.props);
+			await updateMembership({ membership: provisioned.membership.props });
 		}
 
 		const auditId = crypto.randomUUID();
-		await tx.memberships.appendAudit({
-			id: auditId,
-			membershipId: membership.id,
-			userId: input.userId,
-			source: "manual",
-			actorId: input.actorId,
-			reason: input.reason,
-			previousValidUntil,
-			newValidUntil: membership.props.validUntil,
-			createdAt: now,
+		await appendMembershipAudit({
+			entry: {
+				id: auditId,
+				membershipId: provisioned.membership.id,
+				userId: input.userId,
+				source: "manual",
+				actorId: input.actorId,
+				reason: input.reason,
+				previousValidUntil: provisioned.previousValidUntil,
+				newValidUntil: provisioned.membership.props.validUntil,
+				createdAt: now,
+			},
 		});
 
 		const enqueuedJobIds: string[] = [];
-		if (!wasActive || input.reissueInvites) {
+		if (!provisioned.wasActive || input.reissueInvites) {
 			for (const resource of sortedResources) {
-				const job = DeliveryJob.create({
-					id: crypto.randomUUID(),
+				const job = createIssueInviteJob({
 					idempotencyKey: `manual:${auditId}:issue_invite:${resource.id}`,
-					kind: "issue_invite",
-					membershipId: membership.id,
+					membershipId: provisioned.membership.id,
 					userId: input.userId,
 					resourceId: resource.id,
-					payloadJson: JSON.stringify({
-						resourceId: resource.id,
-						planName: plan.props.name,
-						validUntil: membership.props.validUntil.toISOString(),
-						inviteName: `tgp-vip-${auditId.slice(0, 8)}-${resource.id.slice(-6)}`,
-					}),
-					status: "pending",
-					attemptCount: 0,
-					maxAttempts: 5,
-					nextAttemptAt: now,
-					fencingToken: 0,
-					createdAt: now,
-					updatedAt: now,
+					planName: plan.props.name,
+					validUntil: provisioned.membership.props.validUntil,
+					inviteNamePrefix: `tgp-vip-${auditId.slice(0, 8)}`,
+					now,
 				});
-				const enqueued = await tx.deliveryJobs.enqueueIfNew(job.props);
+				const enqueued = await enqueueDeliveryJobIfNew({ job: job.props });
 				if (enqueued.inserted) {
 					enqueuedJobIds.push(enqueued.job.id);
-					await tx.deliveryJobs.appendAudit({
-						id: crypto.randomUUID(),
-						jobId: enqueued.job.id,
-						action: "created",
-						actorId: input.actorId,
-						reason: `Manual grant (${input.reason})`,
-						createdAt: now,
+					await appendDeliveryJobAudit({
+						entry: {
+							id: crypto.randomUUID(),
+							jobId: enqueued.job.id,
+							action: "created",
+							actorId: input.actorId,
+							reason: `Manual grant (${input.reason})`,
+							createdAt: now,
+						},
 					});
 				}
 			}
@@ -134,9 +124,9 @@ export const grantManualAccessCommand = async (
 
 		return {
 			success: true,
-			extended: wasActive,
-			membershipId: membership.id,
-			validUntil: membership.props.validUntil,
+			extended: provisioned.wasActive,
+			membershipId: provisioned.membership.id,
+			validUntil: provisioned.membership.props.validUntil,
 			auditEntryId: auditId,
 			enqueuedJobIds,
 		};

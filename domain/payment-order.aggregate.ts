@@ -86,6 +86,14 @@ export const PaymentOrder = createAggregate({
 			}
 		},
 
+		assertCanAcceptAttempt: (state) => {
+			if (state.status !== "pending") {
+				throw new Error(
+					`Cannot record payment attempt on order in state: ${state.status}`,
+				);
+			}
+		},
+
 		markPaid: (
 			state,
 			transactionId: string,

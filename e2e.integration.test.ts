@@ -23,6 +23,8 @@ import {
 	updateTemplateCommand,
 	resetTemplateCommand,
 	getFormattedMessageQuery,
+	DeliveryOutboxFeature,
+	runInTransaction,
 	TelegramApiError,
 } from "./application";
 import {
@@ -495,20 +497,24 @@ describe("TG Paywall E2E Integration (Transactional Outbox + Failure Recovery + 
 		const jobId = confirmed.enqueuedJobIds[0];
 
 		// Simulate worker-1 claiming the job and crashing right after externalCallStartedAt
-		const [claimed] = await uow.runInTransaction((tx) =>
-			tx.deliveryJobs.claimBatch({
+		const { claimDeliveryJobBatch, updateDeliveryJobWithFencing } =
+			DeliveryOutboxFeature.use();
+		const [claimed] = await runInTransaction(() =>
+			claimDeliveryJobBatch({
 				workerId: "worker-crashed",
 				limit: 1,
 				leaseDurationMs: 30_000,
 				now: clock.now(),
 			}),
 		);
-		await uow.runInTransaction((tx) =>
-			tx.deliveryJobs.updateWithFencing(
-				{ ...claimed, externalCallStartedAt: clock.now(), updatedAt: clock.now() },
-				claimed.fencingToken,
-			),
-		);
+		await updateDeliveryJobWithFencing({
+			job: {
+				...claimed,
+				externalCallStartedAt: clock.now(),
+				updatedAt: clock.now(),
+			},
+			expectedFencingToken: claimed.fencingToken,
+		});
 
 		// Advance past lease expiry -> worker-2 runs recovery
 		clock.advanceSeconds(35);

@@ -1,34 +1,33 @@
 import {
-	DeliveryJob,
 	membershipIsExpiringWithin,
-	membershipDaysRemaining,
+	computeExpiringReminderBucket,
+	createNotificationDmJob,
 } from "../../domain";
-import { runInTransaction } from "../features/unit-of-work.feature";
+import { runInTransaction } from "../features/transaction.feature";
 import { getCurrentTime } from "../features/clock.feature";
+import { MembershipFeature } from "../features/membership.feature";
+import { DeliveryOutboxFeature } from "../features/delivery-outbox.feature";
 
-/**
- * Command: Finds active memberships expiring within `withinDays` and enqueues
- * deduplicated `send_notification_dm` outbox jobs using persistent `sent_notifications`
- * (survives process restarts without duplicate DMs).
- */
 export const enqueueExpiringRemindersCommand = async (input?: {
 	withinDays?: number;
 	now?: Date;
 }) => {
 	const withinDays = input?.withinDays ?? 3;
+	const { listAllMemberships } = MembershipFeature.use();
+	const { recordNotificationIfNew, enqueueDeliveryJobIfNew } =
+		DeliveryOutboxFeature.use();
 	const now = input?.now ?? (await getCurrentTime());
 
-	return runInTransaction(async (tx) => {
-		const all = await tx.memberships.listAllMemberships();
+	return runInTransaction(async () => {
+		const all = await listAllMemberships();
 		const expiring = all.filter((m) =>
 			membershipIsExpiringWithin(m, withinDays, now),
 		);
 
 		const enqueuedJobIds: string[] = [];
 		for (const m of expiring) {
-			const daysLeft = membershipDaysRemaining(m, now);
-			const bucket = `${m.validUntil.toISOString().slice(0, 10)}:d${daysLeft}`;
-			const isNew = await tx.notifications.recordIfNew({
+			const { daysLeft, bucket } = computeExpiringReminderBucket(m, now);
+			const isNew = await recordNotificationIfNew({
 				membershipId: m.id,
 				kind: "expiring_soon",
 				bucket,
@@ -36,28 +35,18 @@ export const enqueueExpiringRemindersCommand = async (input?: {
 			});
 			if (!isNew) continue;
 
-			const job = DeliveryJob.create({
-				id: crypto.randomUUID(),
+			const job = createNotificationDmJob({
 				idempotencyKey: `notify:${m.id}:expiring_soon:${bucket}`,
-				kind: "send_notification_dm",
 				membershipId: m.id,
 				userId: m.userId,
-				payloadJson: JSON.stringify({
-					templateKey: "expiring_soon",
-					variables: {
-						daysLeft: String(daysLeft),
-						expiresAt: m.validUntil.toISOString().slice(0, 10),
-					},
-				}),
-				status: "pending",
-				attemptCount: 0,
-				maxAttempts: 5,
-				nextAttemptAt: now,
-				fencingToken: 0,
-				createdAt: now,
-				updatedAt: now,
+				templateKey: "expiring_soon",
+				variables: {
+					daysLeft: String(daysLeft),
+					expiresAt: m.validUntil.toISOString().slice(0, 10),
+				},
+				now,
 			});
-			const enqueued = await tx.deliveryJobs.enqueueIfNew(job.props);
+			const enqueued = await enqueueDeliveryJobIfNew({ job: job.props });
 			if (enqueued.inserted) {
 				enqueuedJobIds.push(enqueued.job.id);
 			}

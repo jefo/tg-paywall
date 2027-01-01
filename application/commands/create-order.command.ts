@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { PaymentOrder } from "../../domain";
-import { runInTransaction } from "../features/unit-of-work.feature";
+import { runInTransaction } from "../features/transaction.feature";
 import { getCurrentTime } from "../features/clock.feature";
+import { PlanManagementFeature } from "../features/plan-management.feature";
+import { BillingFeature } from "../features/billing.feature";
 import { PaymentFeature } from "../features/payment.feature";
 import { LoggingFeature } from "../features/logging.feature";
 
@@ -12,17 +14,15 @@ const CreateOrderInputSchema = z.object({
 
 type CreateOrderInput = z.infer<typeof CreateOrderInputSchema>;
 
-/**
- * Command: Create a pending PaymentOrder and obtain a provider payment URL.
- * Persists the order BEFORE calling the external payment provider.
- */
 export const createOrderCommand = async (input: CreateOrderInput) => {
 	const { userId, planId } = CreateOrderInputSchema.parse(input);
+	const { findPlanById } = PlanManagementFeature.use();
+	const { saveOrder } = BillingFeature.use();
 	const { paymentProvider } = PaymentFeature.use();
 	const { logger } = LoggingFeature.use();
 
-	const { order, planName } = await runInTransaction(async (tx) => {
-		const plan = await tx.plans.findPlanById(planId);
+	const { order, planName } = await runInTransaction(async () => {
+		const plan = await findPlanById({ id: planId });
 		if (!plan) throw new Error("Plan not found");
 
 		const now = await getCurrentTime();
@@ -36,7 +36,7 @@ export const createOrderCommand = async (input: CreateOrderInput) => {
 			updatedAt: now,
 		});
 
-		await tx.orders.saveOrder(created.props);
+		await saveOrder({ order: created.props });
 		return { order: created, planName: plan.name };
 	});
 

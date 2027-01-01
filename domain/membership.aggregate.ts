@@ -216,3 +216,103 @@ export function membershipIsExpiringWithin(
 	const diffMs = props.validUntil.getTime() - now.getTime();
 	return diffMs > 0 && diffMs <= withinDays * MS_PER_DAY;
 }
+
+/**
+ * Pure domain helper: computes a stable deduplication bucket for pre-expiration reminders.
+ */
+export function computeExpiringReminderBucket(
+	props: MembershipProps,
+	now: Date,
+): { daysLeft: number; bucket: string } {
+	const daysLeft = membershipDaysRemaining(props, now);
+	const bucket = `${props.validUntil.toISOString().slice(0, 10)}:d${daysLeft}`;
+	return { daysLeft, bucket };
+}
+
+/**
+ * Pure domain helper: creates a new Membership or extends an existing one for a plan snapshot.
+ */
+export function provisionMembershipForPlan(input: {
+	existing: MembershipProps | null;
+	userId: string;
+	planId: string;
+	planVersion: number;
+	resources: ResourceRef[];
+	durationDays: number;
+	now: Date;
+}): {
+	membership: Membership;
+	wasActive: boolean;
+	isNew: boolean;
+	previousValidUntil?: Date;
+} {
+	const { existing, userId, planId, planVersion, resources, durationDays, now } =
+		input;
+
+	if (existing) {
+		const membership = Membership.create(existing);
+		membership.actions.extend(durationDays, {
+			resources,
+			planVersion,
+			now,
+		});
+		return {
+			membership,
+			wasActive: existing.status === "active",
+			isNew: false,
+			previousValidUntil: existing.validUntil,
+		};
+	}
+
+	const membership = Membership.create({
+		id: crypto.randomUUID(),
+		userId,
+		planId,
+		planVersion,
+		resources: resources.map((r) => ({ ...r })),
+		status: "active",
+		validUntil: now,
+		createdAt: now,
+		updatedAt: now,
+	});
+	membership.actions.extend(durationDays, {
+		resources,
+		planVersion,
+		now,
+	});
+	return {
+		membership,
+		wasActive: false,
+		isNew: true,
+		previousValidUntil: undefined,
+	};
+}
+
+/**
+ * Pure domain helper: partitions resources into those that must be revoked in Telegram
+ * vs those retained because another active Membership still grants effective access.
+ */
+export function partitionResourcesForRevocation(input: {
+	allUserMemberships: readonly MembershipProps[];
+	userId: string;
+	targetResources: readonly ResourceRef[];
+	now: Date;
+}): { toRevoke: ResourceRef[]; retained: ResourceRef[] } {
+	const toRevoke: ResourceRef[] = [];
+	const retained: ResourceRef[] = [];
+	for (const resource of input.targetResources) {
+		if (
+			hasEffectiveAccessTo(
+				input.allUserMemberships,
+				input.userId,
+				resource.id,
+				input.now,
+			)
+		) {
+			retained.push(resource);
+		} else {
+			toRevoke.push(resource);
+		}
+	}
+	return { toRevoke, retained };
+}

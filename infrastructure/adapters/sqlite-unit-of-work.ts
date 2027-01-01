@@ -1,16 +1,12 @@
+import { AsyncLocalStorage } from "async_hooks";
 import Database from "bun:sqlite";
-import type {
-	PaywallTransactionContext,
-	PaywallTransactionPort,
-	PlanRepository,
-	OrderRepository,
-	PaymentTransactionRepository,
-	WebhookEventRepository,
-	MembershipRepository,
-	DeliveryJobRepository,
-	NotificationDeduplicationRepository,
-	TemplateRepository,
-} from "../../application/ports/storage.port";
+import type { FeaturePorts } from "@sotajs/core";
+import type { TransactionFeature } from "../../application/features/transaction.feature";
+import type { PlanManagementFeature } from "../../application/features/plan-management.feature";
+import type { BillingFeature } from "../../application/features/billing.feature";
+import type { MembershipFeature } from "../../application/features/membership.feature";
+import type { DeliveryOutboxFeature } from "../../application/features/delivery-outbox.feature";
+import type { MessagingFeature } from "../../application/features/messaging.feature";
 import type {
 	PlanDto,
 	PaymentOrderDto,
@@ -19,23 +15,28 @@ import type {
 	MembershipDto,
 	MembershipAuditEntryDto,
 	DeliveryJobDto,
-	DeliveryJobStatusDto,
 	DeliveryJobAuditEntryDto,
 	ResourceRefDto,
-	TemplateDto,
 } from "../../application/paywall.dto";
 
+export interface StorageFeatureBindings {
+	transaction: FeaturePorts<typeof TransactionFeature>;
+	plans: FeaturePorts<typeof PlanManagementFeature>;
+	billing: FeaturePorts<typeof BillingFeature>;
+	memberships: FeaturePorts<typeof MembershipFeature>;
+	outbox: FeaturePorts<typeof DeliveryOutboxFeature>;
+	messaging: FeaturePorts<typeof MessagingFeature>;
+}
+
 /**
- * Single-connection SQLite Unit of Work implementing PaywallTransactionPort.
- *
- * All participating repositories execute on the same Database instance inside
- * a serialized BEGIN IMMEDIATE transaction so payment confirmation,
- * deduplication, entitlement update, and outbox enqueue commit atomically.
+ * Single-connection SQLite storage adapter implementing all SotaJS storage features.
+ * Uses AsyncLocalStorage + serialized BEGIN IMMEDIATE transactions so every
+ * Feature.use() call inside runInTransaction() commits or rolls back atomically.
  */
-export class SqliteUnitOfWork implements PaywallTransactionPort {
+export class SqliteUnitOfWork {
 	public readonly db: Database;
 	private txQueue: Promise<void> = Promise.resolve();
-	private readonly context: PaywallTransactionContext;
+	private readonly inTx = new AsyncLocalStorage<boolean>();
 
 	constructor(
 		dbOrPath: Database | string = process.env.SQLITE_PATH || "paywall.sqlite",
@@ -49,7 +50,6 @@ export class SqliteUnitOfWork implements PaywallTransactionPort {
 		this.db.run("PRAGMA journal_mode = WAL");
 		this.db.run("PRAGMA busy_timeout = 5000");
 		this.initSchema();
-		this.context = this.buildContext();
 	}
 
 	private initSchema(): void {
@@ -198,9 +198,11 @@ export class SqliteUnitOfWork implements PaywallTransactionPort {
 		`);
 	}
 
-	async runInTransaction<T>(
-		operation: (tx: PaywallTransactionContext) => Promise<T>,
-	): Promise<T> {
+	async runInTransaction<T>(operation: () => Promise<T>): Promise<T> {
+		if (this.inTx.getStore()) {
+			return operation();
+		}
+
 		const prev = this.txQueue;
 		let release!: () => void;
 		this.txQueue = new Promise<void>((resolve) => {
@@ -210,14 +212,14 @@ export class SqliteUnitOfWork implements PaywallTransactionPort {
 		await prev;
 		this.db.run("BEGIN IMMEDIATE");
 		try {
-			const result = await operation(this.context);
+			const result = await this.inTx.run(true, operation);
 			this.db.run("COMMIT");
 			return result;
 		} catch (err) {
 			try {
 				this.db.run("ROLLBACK");
 			} catch {
-				// ignore rollback error if already rolled back
+				// ignore rollback error
 			}
 			throw err;
 		} finally {
@@ -225,18 +227,11 @@ export class SqliteUnitOfWork implements PaywallTransactionPort {
 		}
 	}
 
-	/**
-	 * Read-only / direct access to repositories sharing the same SQLite connection.
-	 */
-	get repos(): PaywallTransactionContext {
-		return this.context;
-	}
-
 	close(): void {
 		this.db.close();
 	}
 
-	private buildContext(): PaywallTransactionContext {
+	toFeatureBindings(): StorageFeatureBindings {
 		const db = this.db;
 
 		const mapPlan = (row: any): PlanDto => ({
@@ -349,327 +344,513 @@ export class SqliteUnitOfWork implements PaywallTransactionPort {
 			createdAt: new Date(row.created_at),
 		});
 
-		const plans: PlanRepository = {
-			async savePlan(plan) {
-				db.prepare(`
-					INSERT INTO plans (id, name, price_amount, price_currency, duration_days, resources_json, version, created_at, updated_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(id) DO UPDATE SET
-						name = excluded.name,
-						price_amount = excluded.price_amount,
-						price_currency = excluded.price_currency,
-						duration_days = excluded.duration_days,
-						resources_json = excluded.resources_json,
-						version = excluded.version,
-						updated_at = excluded.updated_at
-				`).run(
-					plan.id,
-					plan.name,
-					plan.price.amount,
-					plan.price.currency,
-					plan.durationDays,
-					JSON.stringify(plan.resources),
-					plan.version,
-					plan.createdAt.toISOString(),
-					plan.updatedAt.toISOString(),
-				);
-			},
-			async findPlanById(id) {
-				const row = db.prepare("SELECT * FROM plans WHERE id = ?").get(id);
-				return row ? mapPlan(row) : null;
-			},
-			async findPlanByName(name) {
-				const row = db.prepare("SELECT * FROM plans WHERE name = ?").get(name);
-				return row ? mapPlan(row) : null;
-			},
-			async listPlans() {
-				const rows = db
-					.prepare("SELECT * FROM plans ORDER BY created_at DESC")
-					.all();
-				return rows.map(mapPlan);
-			},
+		const findTransactionByExternalId = async ({
+			provider,
+			externalPaymentId,
+		}: {
+			provider: string;
+			externalPaymentId: string;
+		}) => {
+			const row = db
+				.prepare(
+					"SELECT * FROM payment_transactions WHERE provider = ? AND external_payment_id = ?",
+				)
+				.get(provider, externalPaymentId);
+			return row ? mapTransaction(row) : null;
 		};
 
-		const orders: OrderRepository = {
-			async saveOrder(order) {
-				db.prepare(`
-					INSERT INTO payment_orders (id, user_id, plan_id, amount, currency, status, paid_transaction_id, membership_id, created_at, updated_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(id) DO UPDATE SET
-						status = excluded.status,
-						paid_transaction_id = excluded.paid_transaction_id,
-						membership_id = excluded.membership_id,
-						updated_at = excluded.updated_at
-				`).run(
-					order.id,
-					order.userId,
-					order.planId,
-					order.money.amount,
-					order.money.currency,
-					order.status,
-					order.paidTransactionId ?? null,
-					order.membershipId ?? null,
-					order.createdAt.toISOString(),
-					order.updatedAt.toISOString(),
-				);
-			},
-			async updateOrder(order) {
-				await orders.saveOrder(order);
-			},
-			async findOrderById(id) {
-				const row = db
-					.prepare("SELECT * FROM payment_orders WHERE id = ?")
-					.get(id);
-				return row ? mapOrder(row) : null;
-			},
-			async findOrdersByUserId(userId) {
-				const rows = db
-					.prepare(
-						"SELECT * FROM payment_orders WHERE user_id = ? ORDER BY created_at DESC",
-					)
-					.all(userId);
-				return rows.map(mapOrder);
-			},
+		const findWebhookEvent = async ({
+			provider,
+			eventId,
+		}: {
+			provider: string;
+			eventId: string;
+		}) => {
+			const row = db
+				.prepare(
+					"SELECT * FROM processed_webhook_events WHERE provider = ? AND event_id = ?",
+				)
+				.get(provider, eventId);
+			return row ? mapWebhook(row) : null;
 		};
 
-		const transactions: PaymentTransactionRepository = {
-			async insertOrFindByExternalId(tx) {
-				const res = db
-					.prepare(`
-						INSERT OR IGNORE INTO payment_transactions
-						(id, order_id, provider, external_payment_id, amount, currency, status, failure_reason, confirmed_at, created_at, updated_at)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					`)
-					.run(
-						tx.id,
-						tx.orderId,
-						tx.provider,
-						tx.externalPaymentId,
-						tx.money.amount,
-						tx.money.currency,
-						tx.status,
-						tx.failureReason ?? null,
-						tx.confirmedAt ? tx.confirmedAt.toISOString() : null,
-						tx.createdAt.toISOString(),
-						tx.updatedAt.toISOString(),
+		const findDeliveryJobByIdempotencyKey = async ({ key }: { key: string }) => {
+			const row = db
+				.prepare("SELECT * FROM delivery_jobs WHERE idempotency_key = ?")
+				.get(key);
+			return row ? mapJob(row) : null;
+		};
+
+		const saveOrder = async ({ order }: { order: PaymentOrderDto }) => {
+			db.prepare(`
+				INSERT INTO payment_orders (id, user_id, plan_id, amount, currency, status, paid_transaction_id, membership_id, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET
+					status = excluded.status,
+					paid_transaction_id = excluded.paid_transaction_id,
+					membership_id = excluded.membership_id,
+					updated_at = excluded.updated_at
+			`).run(
+				order.id,
+				order.userId,
+				order.planId,
+				order.money.amount,
+				order.money.currency,
+				order.status,
+				order.paidTransactionId ?? null,
+				order.membershipId ?? null,
+				order.createdAt.toISOString(),
+				order.updatedAt.toISOString(),
+			);
+		};
+
+		const saveMembership = async ({
+			membership,
+		}: {
+			membership: MembershipDto;
+		}) => {
+			db.prepare(`
+				INSERT INTO memberships (id, user_id, plan_id, plan_version, resources_json, status, valid_until, revoke_reason, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET
+					plan_version = excluded.plan_version,
+					resources_json = excluded.resources_json,
+					status = excluded.status,
+					valid_until = excluded.valid_until,
+					revoke_reason = excluded.revoke_reason,
+					updated_at = excluded.updated_at
+			`).run(
+				membership.id,
+				membership.userId,
+				membership.planId,
+				membership.planVersion,
+				JSON.stringify(membership.resources),
+				membership.status,
+				membership.validUntil.toISOString(),
+				membership.revokeReason ?? null,
+				membership.createdAt.toISOString(),
+				membership.updatedAt.toISOString(),
+			);
+		};
+
+		return {
+			transaction: {
+				runInTransaction: (operation) => this.runInTransaction(operation),
+				lockUserResource: async () => {
+					// SQLite BEGIN IMMEDIATE already serializes writers.
+				},
+			},
+			plans: {
+				savePlan: async ({ plan }) => {
+					db.prepare(`
+						INSERT INTO plans (id, name, price_amount, price_currency, duration_days, resources_json, version, created_at, updated_at)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+						ON CONFLICT(id) DO UPDATE SET
+							name = excluded.name,
+							price_amount = excluded.price_amount,
+							price_currency = excluded.price_currency,
+							duration_days = excluded.duration_days,
+							resources_json = excluded.resources_json,
+							version = excluded.version,
+							updated_at = excluded.updated_at
+					`).run(
+						plan.id,
+						plan.name,
+						plan.price.amount,
+						plan.price.currency,
+						plan.durationDays,
+						JSON.stringify(plan.resources),
+						plan.version,
+						plan.createdAt.toISOString(),
+						plan.updatedAt.toISOString(),
 					);
-				if (res.changes > 0) {
-					return { inserted: true, transaction: tx };
-				}
-				const existing = await transactions.findTransactionByExternalId(
-					tx.provider,
-					tx.externalPaymentId,
-				);
-				if (!existing) {
-					throw new Error(
-						`Transaction conflict without existing row for ${tx.provider}:${tx.externalPaymentId}`,
+				},
+				findPlanById: async ({ id }) => {
+					const row = db.prepare("SELECT * FROM plans WHERE id = ?").get(id);
+					return row ? mapPlan(row) : null;
+				},
+				findPlanByName: async ({ name }) => {
+					const row = db
+						.prepare("SELECT * FROM plans WHERE name = ?")
+						.get(name);
+					return row ? mapPlan(row) : null;
+				},
+				listPlans: async () => {
+					const rows = db
+						.prepare("SELECT * FROM plans ORDER BY created_at DESC")
+						.all();
+					return rows.map(mapPlan);
+				},
+			},
+			billing: {
+				saveOrder,
+				updateOrder: saveOrder,
+				findOrderById: async ({ id }) => {
+					const row = db
+						.prepare("SELECT * FROM payment_orders WHERE id = ?")
+						.get(id);
+					return row ? mapOrder(row) : null;
+				},
+				findOrdersByUserId: async ({ userId }) => {
+					const rows = db
+						.prepare(
+							"SELECT * FROM payment_orders WHERE user_id = ? ORDER BY created_at DESC",
+						)
+						.all(userId);
+					return rows.map(mapOrder);
+				},
+				insertOrFindTransactionByExternalId: async ({ transaction }) => {
+					const res = db
+						.prepare(`
+							INSERT OR IGNORE INTO payment_transactions
+							(id, order_id, provider, external_payment_id, amount, currency, status, failure_reason, confirmed_at, created_at, updated_at)
+							VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+						`)
+						.run(
+							transaction.id,
+							transaction.orderId,
+							transaction.provider,
+							transaction.externalPaymentId,
+							transaction.money.amount,
+							transaction.money.currency,
+							transaction.status,
+							transaction.failureReason ?? null,
+							transaction.confirmedAt
+								? transaction.confirmedAt.toISOString()
+								: null,
+							transaction.createdAt.toISOString(),
+							transaction.updatedAt.toISOString(),
+						);
+					if (res.changes > 0) {
+						return { inserted: true, transaction };
+					}
+					const existing = await findTransactionByExternalId({
+						provider: transaction.provider,
+						externalPaymentId: transaction.externalPaymentId,
+					});
+					if (!existing) {
+						throw new Error(
+							`Transaction conflict without existing row for ${transaction.provider}:${transaction.externalPaymentId}`,
+						);
+					}
+					return { inserted: false, transaction: existing };
+				},
+				updateTransaction: async ({ transaction }) => {
+					db.prepare(`
+						UPDATE payment_transactions
+						SET status = ?, failure_reason = ?, confirmed_at = ?, updated_at = ?
+						WHERE id = ?
+					`).run(
+						transaction.status,
+						transaction.failureReason ?? null,
+						transaction.confirmedAt
+							? transaction.confirmedAt.toISOString()
+							: null,
+						transaction.updatedAt.toISOString(),
+						transaction.id,
 					);
-				}
-				return { inserted: false, transaction: existing };
-			},
-			async updateTransaction(tx) {
-				db.prepare(`
-					UPDATE payment_transactions
-					SET status = ?, failure_reason = ?, confirmed_at = ?, updated_at = ?
-					WHERE id = ?
-				`).run(
-					tx.status,
-					tx.failureReason ?? null,
-					tx.confirmedAt ? tx.confirmedAt.toISOString() : null,
-					tx.updatedAt.toISOString(),
-					tx.id,
-				);
-			},
-			async findTransactionById(id) {
-				const row = db
-					.prepare("SELECT * FROM payment_transactions WHERE id = ?")
-					.get(id);
-				return row ? mapTransaction(row) : null;
-			},
-			async findTransactionByExternalId(provider, externalPaymentId) {
-				const row = db
-					.prepare(
-						"SELECT * FROM payment_transactions WHERE provider = ? AND external_payment_id = ?",
-					)
-					.get(provider, externalPaymentId);
-				return row ? mapTransaction(row) : null;
-			},
-			async findTransactionsByOrderId(orderId) {
-				const rows = db
-					.prepare(
-						"SELECT * FROM payment_transactions WHERE order_id = ? ORDER BY created_at ASC",
-					)
-					.all(orderId);
-				return rows.map(mapTransaction);
-			},
-		};
-
-		const webhooks: WebhookEventRepository = {
-			async recordIfNew(event) {
-				const res = db
-					.prepare(`
-						INSERT OR IGNORE INTO processed_webhook_events
-						(provider, event_id, event_type, payload_hash, received_at, processed_at, payment_transaction_id)
-						VALUES (?, ?, ?, ?, ?, ?, ?)
-					`)
-					.run(
-						event.provider,
-						event.eventId,
-						event.eventType,
-						event.payloadHash,
-						event.receivedAt.toISOString(),
-						event.processedAt ? event.processedAt.toISOString() : null,
-						event.paymentTransactionId ?? null,
+				},
+				findTransactionById: async ({ id }) => {
+					const row = db
+						.prepare("SELECT * FROM payment_transactions WHERE id = ?")
+						.get(id);
+					return row ? mapTransaction(row) : null;
+				},
+				findTransactionByExternalId,
+				findTransactionsByOrderId: async ({ orderId }) => {
+					const rows = db
+						.prepare(
+							"SELECT * FROM payment_transactions WHERE order_id = ? ORDER BY created_at ASC",
+						)
+						.all(orderId);
+					return rows.map(mapTransaction);
+				},
+				recordWebhookEventIfNew: async ({ event }) => {
+					const res = db
+						.prepare(`
+							INSERT OR IGNORE INTO processed_webhook_events
+							(provider, event_id, event_type, payload_hash, received_at, processed_at, payment_transaction_id)
+							VALUES (?, ?, ?, ?, ?, ?, ?)
+						`)
+						.run(
+							event.provider,
+							event.eventId,
+							event.eventType,
+							event.payloadHash,
+							event.receivedAt.toISOString(),
+							event.processedAt ? event.processedAt.toISOString() : null,
+							event.paymentTransactionId ?? null,
+						);
+					if (res.changes > 0) {
+						return { inserted: true, event };
+					}
+					const existing = await findWebhookEvent({
+						provider: event.provider,
+						eventId: event.eventId,
+					});
+					if (!existing) {
+						throw new Error(
+							`Webhook conflict without existing row for ${event.provider}:${event.eventId}`,
+						);
+					}
+					return { inserted: false, event: existing };
+				},
+				markWebhookEventProcessed: async (input) => {
+					db.prepare(`
+						UPDATE processed_webhook_events
+						SET processed_at = ?, payment_transaction_id = ?
+						WHERE provider = ? AND event_id = ?
+					`).run(
+						input.processedAt.toISOString(),
+						input.paymentTransactionId ?? null,
+						input.provider,
+						input.eventId,
 					);
-				if (res.changes > 0) {
-					return { inserted: true, event };
-				}
-				const existing = await webhooks.findWebhookEvent(
-					event.provider,
-					event.eventId,
-				);
-				if (!existing) {
-					throw new Error(
-						`Webhook conflict without existing row for ${event.provider}:${event.eventId}`,
+				},
+				findWebhookEvent,
+			},
+			memberships: {
+				saveMembership,
+				updateMembership: saveMembership,
+				findMembershipById: async ({ id }) => {
+					const row = db
+						.prepare("SELECT * FROM memberships WHERE id = ?")
+						.get(id);
+					return row ? mapMembership(row) : null;
+				},
+				findMembershipByUserAndPlan: async ({ userId, planId }) => {
+					const row = db
+						.prepare(
+							"SELECT * FROM memberships WHERE user_id = ? AND plan_id = ?",
+						)
+						.get(userId, planId);
+					return row ? mapMembership(row) : null;
+				},
+				findMembershipsByUserId: async ({ userId }) => {
+					const rows = db
+						.prepare(
+							"SELECT * FROM memberships WHERE user_id = ? ORDER BY valid_until DESC",
+						)
+						.all(userId);
+					return rows.map(mapMembership);
+				},
+				listAllMemberships: async () => {
+					const rows = db
+						.prepare("SELECT * FROM memberships ORDER BY valid_until DESC")
+						.all();
+					return rows.map(mapMembership);
+				},
+				findExpiredMemberships: async ({ now }) => {
+					const rows = db
+						.prepare(
+							"SELECT * FROM memberships WHERE status = 'active' AND valid_until < ?",
+						)
+						.all(now.toISOString());
+					return rows.map(mapMembership);
+				},
+				appendMembershipAudit: async ({ entry }) => {
+					db.prepare(`
+						INSERT INTO membership_audit_log
+						(id, membership_id, user_id, source, actor_id, reason, previous_valid_until, new_valid_until, created_at)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+					`).run(
+						entry.id,
+						entry.membershipId,
+						entry.userId,
+						entry.source,
+						entry.actorId,
+						entry.reason,
+						entry.previousValidUntil
+							? entry.previousValidUntil.toISOString()
+							: null,
+						entry.newValidUntil ? entry.newValidUntil.toISOString() : null,
+						entry.createdAt.toISOString(),
 					);
-				}
-				return { inserted: false, event: existing };
+				},
+				listMembershipAudit: async ({ membershipId }) => {
+					const rows = db
+						.prepare(
+							"SELECT * FROM membership_audit_log WHERE membership_id = ? ORDER BY created_at ASC",
+						)
+						.all(membershipId);
+					return rows.map(mapMembershipAudit);
+				},
 			},
-			async markProcessed(input) {
-				db.prepare(`
-					UPDATE processed_webhook_events
-					SET processed_at = ?, payment_transaction_id = ?
-					WHERE provider = ? AND event_id = ?
-				`).run(
-					input.processedAt.toISOString(),
-					input.paymentTransactionId ?? null,
-					input.provider,
-					input.eventId,
-				);
-			},
-			async findWebhookEvent(provider, eventId) {
-				const row = db
-					.prepare(
-						"SELECT * FROM processed_webhook_events WHERE provider = ? AND event_id = ?",
-					)
-					.get(provider, eventId);
-				return row ? mapWebhook(row) : null;
-			},
-		};
+			outbox: {
+				enqueueDeliveryJobIfNew: async ({ job }) => {
+					const res = db
+						.prepare(`
+							INSERT OR IGNORE INTO delivery_jobs
+							(id, idempotency_key, kind, membership_id, user_id, resource_id, payload_json, result_json, status, attempt_count, max_attempts, next_attempt_at, lease_owner, lease_until, fencing_token, external_call_started_at, last_error, error_class, created_at, updated_at)
+							VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+						`)
+						.run(
+							job.id,
+							job.idempotencyKey,
+							job.kind,
+							job.membershipId,
+							job.userId,
+							job.resourceId ?? null,
+							job.payloadJson,
+							job.resultJson ?? null,
+							job.status,
+							job.attemptCount,
+							job.maxAttempts,
+							job.nextAttemptAt.toISOString(),
+							job.leaseOwner ?? null,
+							job.leaseUntil ? job.leaseUntil.toISOString() : null,
+							job.fencingToken,
+							job.externalCallStartedAt
+								? job.externalCallStartedAt.toISOString()
+								: null,
+							job.lastError ?? null,
+							job.errorClass ?? null,
+							job.createdAt.toISOString(),
+							job.updatedAt.toISOString(),
+						);
+					if (res.changes > 0) {
+						return { inserted: true, job };
+					}
+					const existing = await findDeliveryJobByIdempotencyKey({
+						key: job.idempotencyKey,
+					});
+					if (!existing) {
+						throw new Error(
+							`DeliveryJob conflict without existing row for key ${job.idempotencyKey}`,
+						);
+					}
+					return { inserted: false, job: existing };
+				},
+				findDeliveryJobById: async ({ id }) => {
+					const row = db
+						.prepare("SELECT * FROM delivery_jobs WHERE id = ?")
+						.get(id);
+					return row ? mapJob(row) : null;
+				},
+				findDeliveryJobByIdempotencyKey,
+				listDeliveryJobs: async (filter) => {
+					const clauses: string[] = [];
+					const params: any[] = [];
+					if (filter?.status && filter.status.length > 0) {
+						clauses.push(
+							`status IN (${filter.status.map(() => "?").join(", ")})`,
+						);
+						params.push(...filter.status);
+					}
+					if (filter?.userId) {
+						clauses.push("user_id = ?");
+						params.push(filter.userId);
+					}
+					if (filter?.membershipId) {
+						clauses.push("membership_id = ?");
+						params.push(filter.membershipId);
+					}
+					const where =
+						clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+					const limit = filter?.limit ? `LIMIT ${Number(filter.limit)}` : "";
+					const rows = db
+						.prepare(
+							`SELECT * FROM delivery_jobs ${where} ORDER BY created_at ASC ${limit}`,
+						)
+						.all(...params);
+					return rows.map(mapJob);
+				},
+				claimDeliveryJobBatch: async (input) => {
+					const nowIso = input.now.toISOString();
+					const leaseUntilIso = new Date(
+						input.now.getTime() + input.leaseDurationMs,
+					).toISOString();
 
-		const memberships: MembershipRepository = {
-			async saveMembership(membership) {
-				db.prepare(`
-					INSERT INTO memberships (id, user_id, plan_id, plan_version, resources_json, status, valid_until, revoke_reason, created_at, updated_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(id) DO UPDATE SET
-						plan_version = excluded.plan_version,
-						resources_json = excluded.resources_json,
-						status = excluded.status,
-						valid_until = excluded.valid_until,
-						revoke_reason = excluded.revoke_reason,
-						updated_at = excluded.updated_at
-				`).run(
-					membership.id,
-					membership.userId,
-					membership.planId,
-					membership.planVersion,
-					JSON.stringify(membership.resources),
-					membership.status,
-					membership.validUntil.toISOString(),
-					membership.revokeReason ?? null,
-					membership.createdAt.toISOString(),
-					membership.updatedAt.toISOString(),
-				);
-			},
-			async updateMembership(membership) {
-				await memberships.saveMembership(membership);
-			},
-			async findMembershipById(id) {
-				const row = db
-					.prepare("SELECT * FROM memberships WHERE id = ?")
-					.get(id);
-				return row ? mapMembership(row) : null;
-			},
-			async findMembershipByUserAndPlan(userId, planId) {
-				const row = db
-					.prepare(
-						"SELECT * FROM memberships WHERE user_id = ? AND plan_id = ?",
-					)
-					.get(userId, planId);
-				return row ? mapMembership(row) : null;
-			},
-			async findMembershipsByUserId(userId) {
-				const rows = db
-					.prepare(
-						"SELECT * FROM memberships WHERE user_id = ? ORDER BY valid_until DESC",
-					)
-					.all(userId);
-				return rows.map(mapMembership);
-			},
-			async listAllMemberships() {
-				const rows = db
-					.prepare("SELECT * FROM memberships ORDER BY valid_until DESC")
-					.all();
-				return rows.map(mapMembership);
-			},
-			async findExpiredMemberships(now) {
-				const rows = db
-					.prepare(
-						"SELECT * FROM memberships WHERE status = 'active' AND valid_until < ?",
-					)
-					.all(now.toISOString());
-				return rows.map(mapMembership);
-			},
-			async appendAudit(entry) {
-				db.prepare(`
-					INSERT INTO membership_audit_log
-					(id, membership_id, user_id, source, actor_id, reason, previous_valid_until, new_valid_until, created_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-				`).run(
-					entry.id,
-					entry.membershipId,
-					entry.userId,
-					entry.source,
-					entry.actorId,
-					entry.reason,
-					entry.previousValidUntil
-						? entry.previousValidUntil.toISOString()
-						: null,
-					entry.newValidUntil ? entry.newValidUntil.toISOString() : null,
-					entry.createdAt.toISOString(),
-				);
-			},
-			async listAuditByMembershipId(membershipId) {
-				const rows = db
-					.prepare(
-						"SELECT * FROM membership_audit_log WHERE membership_id = ? ORDER BY created_at ASC",
-					)
-					.all(membershipId);
-				return rows.map(mapMembershipAudit);
-			},
-		};
+					const candidates = db
+						.prepare(`
+							SELECT id FROM delivery_jobs
+							WHERE status IN ('pending', 'retry_wait')
+							  AND next_attempt_at <= ?
+							ORDER BY next_attempt_at ASC, created_at ASC
+							LIMIT ?
+						`)
+						.all(nowIso, input.limit) as Array<{ id: string }>;
 
-		const deliveryJobs: DeliveryJobRepository = {
-			async enqueueIfNew(job) {
-				const res = db
-					.prepare(`
-						INSERT OR IGNORE INTO delivery_jobs
-						(id, idempotency_key, kind, membership_id, user_id, resource_id, payload_json, result_json, status, attempt_count, max_attempts, next_attempt_at, lease_owner, lease_until, fencing_token, external_call_started_at, last_error, error_class, created_at, updated_at)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					`)
-					.run(
-						job.id,
-						job.idempotencyKey,
-						job.kind,
-						job.membershipId,
-						job.userId,
-						job.resourceId ?? null,
-						job.payloadJson,
+					const claimed: DeliveryJobDto[] = [];
+					for (const { id } of candidates) {
+						const row = db
+							.prepare(`
+								UPDATE delivery_jobs
+								SET status = 'processing',
+									attempt_count = attempt_count + 1,
+									fencing_token = fencing_token + 1,
+									lease_owner = ?,
+									lease_until = ?,
+									external_call_started_at = NULL,
+									updated_at = ?
+								WHERE id = ?
+								  AND status IN ('pending', 'retry_wait')
+								  AND next_attempt_at <= ?
+								RETURNING *
+							`)
+							.get(input.workerId, leaseUntilIso, nowIso, id, nowIso);
+						if (row) {
+							claimed.push(mapJob(row));
+						}
+					}
+					return claimed;
+				},
+				updateDeliveryJobWithFencing: async ({
+					job,
+					expectedFencingToken,
+				}) => {
+					const res = db
+						.prepare(`
+							UPDATE delivery_jobs
+							SET result_json = ?,
+								status = ?,
+								attempt_count = ?,
+								next_attempt_at = ?,
+								lease_owner = ?,
+								lease_until = ?,
+								external_call_started_at = ?,
+								last_error = ?,
+								error_class = ?,
+								updated_at = ?
+							WHERE id = ? AND fencing_token = ?
+						`)
+						.run(
+							job.resultJson ?? null,
+							job.status,
+							job.attemptCount,
+							job.nextAttemptAt.toISOString(),
+							job.leaseOwner ?? null,
+							job.leaseUntil ? job.leaseUntil.toISOString() : null,
+							job.externalCallStartedAt
+								? job.externalCallStartedAt.toISOString()
+								: null,
+							job.lastError ?? null,
+							job.errorClass ?? null,
+							job.updatedAt.toISOString(),
+							job.id,
+							expectedFencingToken,
+						);
+					return res.changes > 0;
+				},
+				saveDeliveryJob: async ({ job }) => {
+					db.prepare(`
+						UPDATE delivery_jobs
+						SET result_json = ?,
+							status = ?,
+							attempt_count = ?,
+							next_attempt_at = ?,
+							lease_owner = ?,
+							lease_until = ?,
+							fencing_token = ?,
+							external_call_started_at = ?,
+							last_error = ?,
+							error_class = ?,
+							updated_at = ?
+						WHERE id = ?
+					`).run(
 						job.resultJson ?? null,
 						job.status,
 						job.attemptCount,
-						job.maxAttempts,
 						job.nextAttemptAt.toISOString(),
 						job.leaseOwner ?? null,
 						job.leaseUntil ? job.leaseUntil.toISOString() : null,
@@ -679,275 +860,88 @@ export class SqliteUnitOfWork implements PaywallTransactionPort {
 							: null,
 						job.lastError ?? null,
 						job.errorClass ?? null,
-						job.createdAt.toISOString(),
-						job.updatedAt.toISOString(),
-					);
-				if (res.changes > 0) {
-					return { inserted: true, job };
-				}
-				const existing = await deliveryJobs.findJobByIdempotencyKey(
-					job.idempotencyKey,
-				);
-				if (!existing) {
-					throw new Error(
-						`DeliveryJob conflict without existing row for key ${job.idempotencyKey}`,
-					);
-				}
-				return { inserted: false, job: existing };
-			},
-			async findJobById(id) {
-				const row = db
-					.prepare("SELECT * FROM delivery_jobs WHERE id = ?")
-					.get(id);
-				return row ? mapJob(row) : null;
-			},
-			async findJobByIdempotencyKey(key) {
-				const row = db
-					.prepare("SELECT * FROM delivery_jobs WHERE idempotency_key = ?")
-					.get(key);
-				return row ? mapJob(row) : null;
-			},
-			async listJobs(filter) {
-				const clauses: string[] = [];
-				const params: any[] = [];
-				if (filter?.status && filter.status.length > 0) {
-					clauses.push(
-						`status IN (${filter.status.map(() => "?").join(", ")})`,
-					);
-					params.push(...filter.status);
-				}
-				if (filter?.userId) {
-					clauses.push("user_id = ?");
-					params.push(filter.userId);
-				}
-				if (filter?.membershipId) {
-					clauses.push("membership_id = ?");
-					params.push(filter.membershipId);
-				}
-				const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-				const limit = filter?.limit ? `LIMIT ${Number(filter.limit)}` : "";
-				const rows = db
-					.prepare(
-						`SELECT * FROM delivery_jobs ${where} ORDER BY created_at ASC ${limit}`,
-					)
-					.all(...params);
-				return rows.map(mapJob);
-			},
-			async claimBatch(input) {
-				const nowIso = input.now.toISOString();
-				const leaseUntilIso = new Date(
-					input.now.getTime() + input.leaseDurationMs,
-				).toISOString();
-
-				const candidates = db
-					.prepare(`
-						SELECT id FROM delivery_jobs
-						WHERE status IN ('pending', 'retry_wait')
-						  AND next_attempt_at <= ?
-						ORDER BY next_attempt_at ASC, created_at ASC
-						LIMIT ?
-					`)
-					.all(nowIso, input.limit) as Array<{ id: string }>;
-
-				const claimed: DeliveryJobDto[] = [];
-				for (const { id } of candidates) {
-					const row = db
-						.prepare(`
-							UPDATE delivery_jobs
-							SET status = 'processing',
-								attempt_count = attempt_count + 1,
-								fencing_token = fencing_token + 1,
-								lease_owner = ?,
-								lease_until = ?,
-								external_call_started_at = NULL,
-								updated_at = ?
-							WHERE id = ?
-							  AND status IN ('pending', 'retry_wait')
-							  AND next_attempt_at <= ?
-							RETURNING *
-						`)
-						.get(input.workerId, leaseUntilIso, nowIso, id, nowIso);
-					if (row) {
-						claimed.push(mapJob(row));
-					}
-				}
-				return claimed;
-			},
-			async updateWithFencing(job, expectedFencingToken) {
-				const res = db
-					.prepare(`
-						UPDATE delivery_jobs
-						SET result_json = ?,
-							status = ?,
-							attempt_count = ?,
-							next_attempt_at = ?,
-							lease_owner = ?,
-							lease_until = ?,
-							external_call_started_at = ?,
-							last_error = ?,
-							error_class = ?,
-							updated_at = ?
-						WHERE id = ? AND fencing_token = ?
-					`)
-					.run(
-						job.resultJson ?? null,
-						job.status,
-						job.attemptCount,
-						job.nextAttemptAt.toISOString(),
-						job.leaseOwner ?? null,
-						job.leaseUntil ? job.leaseUntil.toISOString() : null,
-						job.externalCallStartedAt
-							? job.externalCallStartedAt.toISOString()
-							: null,
-						job.lastError ?? null,
-						job.errorClass ?? null,
 						job.updatedAt.toISOString(),
 						job.id,
-						expectedFencingToken,
 					);
-				return res.changes > 0;
-			},
-			async saveJob(job) {
-				db.prepare(`
-					UPDATE delivery_jobs
-					SET result_json = ?,
-						status = ?,
-						attempt_count = ?,
-						next_attempt_at = ?,
-						lease_owner = ?,
-						lease_until = ?,
-						fencing_token = ?,
-						external_call_started_at = ?,
-						last_error = ?,
-						error_class = ?,
-						updated_at = ?
-					WHERE id = ?
-				`).run(
-					job.resultJson ?? null,
-					job.status,
-					job.attemptCount,
-					job.nextAttemptAt.toISOString(),
-					job.leaseOwner ?? null,
-					job.leaseUntil ? job.leaseUntil.toISOString() : null,
-					job.fencingToken,
-					job.externalCallStartedAt
-						? job.externalCallStartedAt.toISOString()
-						: null,
-					job.lastError ?? null,
-					job.errorClass ?? null,
-					job.updatedAt.toISOString(),
-					job.id,
-				);
-			},
-			async findExpiredLeases(now) {
-				const rows = db
-					.prepare(`
-						SELECT * FROM delivery_jobs
-						WHERE status = 'processing' AND lease_until IS NOT NULL AND lease_until <= ?
-						ORDER BY lease_until ASC
-					`)
-					.all(now.toISOString());
-				return rows.map(mapJob);
-			},
-			async appendAudit(entry) {
-				db.prepare(`
-					INSERT INTO delivery_job_audit_log
-					(id, job_id, action, actor_id, reason, detail, created_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?)
-				`).run(
-					entry.id,
-					entry.jobId,
-					entry.action,
-					entry.actorId,
-					entry.reason ?? null,
-					entry.detail ?? null,
-					entry.createdAt.toISOString(),
-				);
-			},
-			async listAuditByJobId(jobId) {
-				const rows = db
-					.prepare(
-						"SELECT * FROM delivery_job_audit_log WHERE job_id = ? ORDER BY created_at ASC",
-					)
-					.all(jobId);
-				return rows.map(mapJobAudit);
-			},
-		};
-
-		const notifications: NotificationDeduplicationRepository = {
-			async recordIfNew(input) {
-				const res = db
-					.prepare(`
-						INSERT OR IGNORE INTO sent_notifications (membership_id, kind, bucket, sent_at)
-						VALUES (?, ?, ?, ?)
-					`)
-					.run(
-						input.membershipId,
-						input.kind,
-						input.bucket,
-						input.sentAt.toISOString(),
+				},
+				findExpiredDeliveryLeases: async ({ now }) => {
+					const rows = db
+						.prepare(`
+							SELECT * FROM delivery_jobs
+							WHERE status = 'processing' AND lease_until IS NOT NULL AND lease_until <= ?
+							ORDER BY lease_until ASC
+						`)
+						.all(now.toISOString());
+					return rows.map(mapJob);
+				},
+				appendDeliveryJobAudit: async ({ entry }) => {
+					db.prepare(`
+						INSERT INTO delivery_job_audit_log
+						(id, job_id, action, actor_id, reason, detail, created_at)
+						VALUES (?, ?, ?, ?, ?, ?, ?)
+					`).run(
+						entry.id,
+						entry.jobId,
+						entry.action,
+						entry.actorId,
+						entry.reason ?? null,
+						entry.detail ?? null,
+						entry.createdAt.toISOString(),
 					);
-				return res.changes > 0;
+				},
+				listDeliveryJobAudit: async ({ jobId }) => {
+					const rows = db
+						.prepare(
+							"SELECT * FROM delivery_job_audit_log WHERE job_id = ? ORDER BY created_at ASC",
+						)
+						.all(jobId);
+					return rows.map(mapJobAudit);
+				},
+				recordNotificationIfNew: async (input) => {
+					const res = db
+						.prepare(`
+							INSERT OR IGNORE INTO sent_notifications (membership_id, kind, bucket, sent_at)
+							VALUES (?, ?, ?, ?)
+						`)
+						.run(
+							input.membershipId,
+							input.kind,
+							input.bucket,
+							input.sentAt.toISOString(),
+						);
+					return res.changes > 0;
+				},
+				hasNotificationBeenSent: async (input) => {
+					const row = db
+						.prepare(
+							"SELECT 1 FROM sent_notifications WHERE membership_id = ? AND kind = ? AND bucket = ?",
+						)
+						.get(input.membershipId, input.kind, input.bucket);
+					return Boolean(row);
+				},
 			},
-			async hasBeenSent(input) {
-				const row = db
-					.prepare(
-						"SELECT 1 FROM sent_notifications WHERE membership_id = ? AND kind = ? AND bucket = ?",
-					)
-					.get(input.membershipId, input.kind, input.bucket);
-				return Boolean(row);
-			},
-		};
-
-		const templates: TemplateRepository = {
-			async getTemplate(key) {
-				const row = db
-					.prepare("SELECT * FROM message_templates WHERE key = ?")
-					.get(key) as any;
-				if (!row) return null;
-				return {
-					key: row.key,
-					content: row.content,
-					updatedAt: new Date(row.updated_at),
-				};
-			},
-			async saveTemplate(template) {
-				db.prepare(`
-					INSERT INTO message_templates (key, content, updated_at)
-					VALUES (?, ?, ?)
-					ON CONFLICT(key) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at
-				`).run(
-					template.key,
-					template.content,
-					(template.updatedAt ?? new Date()).toISOString(),
-				);
-			},
-			async deleteTemplate(key) {
-				db.prepare("DELETE FROM message_templates WHERE key = ?").run(key);
-			},
-			async listTemplates() {
-				const rows = db
-					.prepare("SELECT * FROM message_templates ORDER BY key ASC")
-					.all() as any[];
-				return rows.map((row) => ({
-					key: row.key,
-					content: row.content,
-					updatedAt: new Date(row.updated_at),
-				}));
-			},
-		};
-
-		return {
-			plans,
-			orders,
-			transactions,
-			webhooks,
-			memberships,
-			deliveryJobs,
-			notifications,
-			templates,
-			async lockUserResource(_userId: string, _resourceId: string) {
-				// SQLite BEGIN IMMEDIATE already serializes all writers on this DB.
+			messaging: {
+				getTemplate: async ({ key }) => {
+					const row = db
+						.prepare("SELECT * FROM message_templates WHERE key = ?")
+						.get(key) as any;
+					if (!row) return null;
+					return {
+						key: row.key,
+						content: row.content,
+						updatedAt: new Date(row.updated_at),
+					};
+				},
+				saveTemplate: async ({ key, content }) => {
+					db.prepare(`
+						INSERT INTO message_templates (key, content, updated_at)
+						VALUES (?, ?, ?)
+						ON CONFLICT(key) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at
+					`).run(key, content, new Date().toISOString());
+				},
+				deleteTemplate: async ({ key }) => {
+					db.prepare("DELETE FROM message_templates WHERE key = ?").run(key);
+				},
 			},
 		};
 	}

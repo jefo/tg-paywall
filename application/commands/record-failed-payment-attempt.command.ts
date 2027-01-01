@@ -1,7 +1,8 @@
 import { z } from "zod";
-import { PaymentTransaction } from "../../domain";
-import { runInTransaction } from "../features/unit-of-work.feature";
+import { PaymentOrder, PaymentTransaction } from "../../domain";
+import { runInTransaction } from "../features/transaction.feature";
 import { getCurrentTime } from "../features/clock.feature";
+import { BillingFeature } from "../features/billing.feature";
 
 const RecordFailedPaymentAttemptInputSchema = z.object({
 	orderId: z.string().uuid(),
@@ -14,42 +15,40 @@ export type RecordFailedPaymentAttemptInput = z.infer<
 	typeof RecordFailedPaymentAttemptInputSchema
 >;
 
-/**
- * Records a failed payment attempt for a pending PaymentOrder without
- * terminating the order itself, allowing the user to retry with another provider.
- */
 export const recordFailedPaymentAttemptCommand = async (
 	rawInput: RecordFailedPaymentAttemptInput,
 ) => {
 	const input = RecordFailedPaymentAttemptInputSchema.parse(rawInput);
-	return runInTransaction(async (tx) => {
+	const { findOrderById, insertOrFindTransactionByExternalId } =
+		BillingFeature.use();
+
+	return runInTransaction(async () => {
 		const now = await getCurrentTime();
-		const order = await tx.orders.findOrderById(input.orderId);
-		if (!order) {
+		const orderData = await findOrderById({ id: input.orderId });
+		if (!orderData) {
 			throw new Error("Payment order not found");
 		}
-		if (order.status !== "pending") {
-			throw new Error(
-				`Cannot record failed attempt on order in state: ${order.status}`,
-			);
-		}
+		const order = PaymentOrder.create(orderData);
+		order.actions.assertCanAcceptAttempt();
 
 		const attempt = PaymentTransaction.create({
 			id: crypto.randomUUID(),
 			orderId: order.id,
 			provider: input.provider,
 			externalPaymentId: input.externalPaymentId,
-			money: order.money,
+			money: order.props.money,
 			status: "pending",
 			createdAt: now,
 			updatedAt: now,
 		});
 		attempt.actions.markFailed(input.reason, now);
 
-		const saved = await tx.transactions.insertOrFindByExternalId(attempt.props);
+		const saved = await insertOrFindTransactionByExternalId({
+			transaction: attempt.props,
+		});
 		return {
 			transactionId: saved.transaction.id,
-			orderStatus: order.status,
+			orderStatus: order.props.status,
 		};
 	});
 };

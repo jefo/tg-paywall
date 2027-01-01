@@ -4,25 +4,27 @@
  * Uses SQLite by default for zero-config single-node deployments,
  * and supports PostgreSQL (DATABASE_TYPE=postgres + DATABASE_URL)
  * for multi-instance and managed cloud deployments.
+ * All contracts are pure @sotajs/core Features/Ports (zero Repository interfaces).
  */
 
 import { defineCore } from "@sotajs/core";
 import { SystemClock } from "./domain";
 import {
+	TransactionFeature,
+	ClockFeature,
 	PlanManagementFeature,
 	BillingFeature,
 	MembershipFeature,
+	DeliveryOutboxFeature,
 	PaymentFeature,
 	TelegramFeature,
 	LoggingFeature,
 	MessagingFeature,
-	UnitOfWorkFeature,
-	ClockFeature,
-	type PaywallTransactionPort,
 } from "./application";
 import {
 	SqliteUnitOfWork,
 	PostgresUnitOfWork,
+	type StorageFeatureBindings,
 	MockPaymentAdapter,
 	TelegramNativePaymentAdapter,
 	YookassaPaymentAdapter,
@@ -37,79 +39,28 @@ import { getConfig } from "./config";
 const config = getConfig();
 
 export const core = defineCore({
-	uow: UnitOfWorkFeature,
+	transaction: TransactionFeature,
 	clock: ClockFeature,
 	plans: PlanManagementFeature,
 	billing: BillingFeature,
 	memberships: MembershipFeature,
+	outbox: DeliveryOutboxFeature,
 	payment: PaymentFeature,
 	telegram: TelegramFeature,
 	logging: LoggingFeature,
 	messaging: MessagingFeature,
 });
 
-export function bindStorageFromUnitOfWork(uow: PaywallTransactionPort) {
-	core.bind({
-		uow: {
-			runInTransaction: async (op) => uow.runInTransaction(op),
-		},
-		plans: {
-			savePlan: ({ plan }) => uow.runInTransaction((tx) => tx.plans.savePlan(plan)),
-			findPlanById: ({ id }) =>
-				uow.runInTransaction((tx) => tx.plans.findPlanById(id)),
-			findPlanByName: ({ name }) =>
-				uow.runInTransaction((tx) => tx.plans.findPlanByName(name)),
-			listPlans: () => uow.runInTransaction((tx) => tx.plans.listPlans()),
-		},
-		billing: {
-			saveOrder: ({ order }) =>
-				uow.runInTransaction((tx) => tx.orders.saveOrder(order)),
-			updateOrder: ({ order }) =>
-				uow.runInTransaction((tx) => tx.orders.updateOrder(order)),
-			findOrderById: ({ id }) =>
-				uow.runInTransaction((tx) => tx.orders.findOrderById(id)),
-			findOrdersByUserId: ({ userId }) =>
-				uow.runInTransaction((tx) => tx.orders.findOrdersByUserId(userId)),
-		},
-		memberships: {
-			saveMembership: ({ membership }) =>
-				uow.runInTransaction((tx) => tx.memberships.saveMembership(membership)),
-			updateMembership: ({ membership }) =>
-				uow.runInTransaction((tx) => tx.memberships.updateMembership(membership)),
-			findMembershipById: ({ id }) =>
-				uow.runInTransaction((tx) => tx.memberships.findMembershipById(id)),
-			findMembershipByUserAndPlan: ({ userId, planId }) =>
-				uow.runInTransaction((tx) =>
-					tx.memberships.findMembershipByUserAndPlan(userId, planId),
-				),
-			findMembershipsByUserId: ({ userId }) =>
-				uow.runInTransaction((tx) =>
-					tx.memberships.findMembershipsByUserId(userId),
-				),
-			listAllMemberships: () =>
-				uow.runInTransaction((tx) => tx.memberships.listAllMemberships()),
-			findExpiredMemberships: ({ now }) =>
-				uow.runInTransaction((tx) => tx.memberships.findExpiredMemberships(now)),
-		},
-		messaging: {
-			getTemplate: ({ key }) =>
-				uow.runInTransaction((tx) => tx.templates.getTemplate(key)),
-			saveTemplate: ({ key, content }) =>
-				uow.runInTransaction((tx) =>
-					tx.templates.saveTemplate({ key, content, updatedAt: new Date() }),
-				),
-			deleteTemplate: ({ key }) =>
-				uow.runInTransaction((tx) => tx.templates.deleteTemplate(key)),
-		},
-	});
+export function bindStorageFromUnitOfWork(storage: {
+	toFeatureBindings(): StorageFeatureBindings;
+}) {
+	core.bind(storage.toFeatureBindings());
 }
 
-function createUnitOfWork(): PaywallTransactionPort {
+function createStorageAdapter() {
 	if (config.databaseType === "postgres") {
 		if (!config.databaseUrl) {
-			throw new Error(
-				"DATABASE_URL is required when DATABASE_TYPE=postgres",
-			);
+			throw new Error("DATABASE_URL is required when DATABASE_TYPE=postgres");
 		}
 		return new PostgresUnitOfWork(config.databaseUrl);
 	}
@@ -180,7 +131,7 @@ function createPaymentAdapter() {
 	}
 }
 
-export const defaultUnitOfWork = createUnitOfWork();
+export const defaultUnitOfWork = createStorageAdapter();
 const systemClock = new SystemClock();
 
 bindStorageFromUnitOfWork(defaultUnitOfWork);

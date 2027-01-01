@@ -84,7 +84,7 @@ application/
                         # revokeMembership, revokeExpiredMemberships, enqueueExpiringReminders, operatorReplay/Resolve
   workers/              # outbox-worker.ts (lease recovery, fencing, retry_after, backoff+jitter, effective-access recheck)
   queries/              # listPlans, checkAccess, inspectUserAccess, listProblematicDeliveryJobs, ...
-  ports/                # storage.port.ts (PaywallTransactionPort + repository contracts)
+  features/             # Pure @sotajs/core Feature/Port contracts (Transaction, Billing, Membership, DeliveryOutbox, Telegram, Payment, Clock)
 infrastructure/
   adapters/             # SqliteUnitOfWork, PostgresUnitOfWork, RealTelegramAdapter, Payment Providers, grammY
   webhook-verifier.ts   # Fail-closed HMAC/MD5/Stripe-Signature verification + event normalization

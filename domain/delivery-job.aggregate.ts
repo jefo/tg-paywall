@@ -318,3 +318,189 @@ export const DeliveryJob = createAggregate({
 });
 
 export type DeliveryJob = ReturnType<typeof DeliveryJob.create>;
+
+export interface DeliveryFailurePolicyOptions {
+	baseBackoffMs: number;
+	maxBackoffMs: number;
+	jitterFn: () => number;
+	dmUncertainPolicy: "at_least_once" | "unknown";
+}
+
+export function computeDeliveryBackoffMs(
+	attemptCount: number,
+	baseBackoffMs: number,
+	maxBackoffMs: number,
+	jitterFn: () => number,
+): number {
+	const exp = Math.min(
+		maxBackoffMs,
+		baseBackoffMs * 2 ** Math.max(0, attemptCount - 1),
+	);
+	const jitter = Math.floor(exp * 0.25 * jitterFn());
+	return exp + jitter;
+}
+
+/**
+ * Pure domain policy: applies a classified external failure to a claimed DeliveryJob
+ * (deciding between unknown, dead, or retry_wait with retry_after / exponential backoff).
+ */
+export function applyDeliveryFailurePolicy(
+	job: DeliveryJob,
+	input: {
+		fencingToken: number;
+		errorClass: DeliveryErrorClass;
+		message: string;
+		retryAfterSeconds?: number;
+		now: Date;
+	},
+	policy: DeliveryFailurePolicyOptions,
+): "retry_wait" | "dead" | "unknown" {
+	const { fencingToken, errorClass, message, retryAfterSeconds, now } = input;
+	const isDm =
+		job.props.kind === "send_invite_dm" ||
+		job.props.kind === "send_notification_dm";
+
+	const treatUncertainAsUnknown =
+		errorClass === "uncertain" &&
+		(isNonIdempotentExternalEffect(job.props.kind) ||
+			(isDm && policy.dmUncertainPolicy === "unknown"));
+
+	if (treatUncertainAsUnknown) {
+		job.actions.markUnknown(fencingToken, message, now);
+	} else if (errorClass === "permanent") {
+		job.actions.markDead(fencingToken, message, "permanent", now);
+	} else {
+		const delayMs =
+			retryAfterSeconds !== undefined
+				? retryAfterSeconds * 1000
+				: computeDeliveryBackoffMs(
+						job.props.attemptCount,
+						policy.baseBackoffMs,
+						policy.maxBackoffMs,
+						policy.jitterFn,
+					);
+		job.actions.scheduleRetry(fencingToken, message, delayMs, now);
+	}
+
+	return job.props.status as "retry_wait" | "dead" | "unknown";
+}
+
+export function createIssueInviteJob(input: {
+	idempotencyKey: string;
+	membershipId: string;
+	userId: string;
+	resourceId: string;
+	planName: string;
+	validUntil: Date;
+	inviteNamePrefix: string;
+	now: Date;
+}): DeliveryJob {
+	return DeliveryJob.create({
+		id: crypto.randomUUID(),
+		idempotencyKey: input.idempotencyKey,
+		kind: "issue_invite",
+		membershipId: input.membershipId,
+		userId: input.userId,
+		resourceId: input.resourceId,
+		payloadJson: JSON.stringify({
+			resourceId: input.resourceId,
+			planName: input.planName,
+			validUntil: input.validUntil.toISOString(),
+			inviteName: `${input.inviteNamePrefix}-${input.resourceId.slice(-6)}`,
+		}),
+		status: "pending",
+		attemptCount: 0,
+		maxAttempts: 5,
+		nextAttemptAt: input.now,
+		fencingToken: 0,
+		createdAt: input.now,
+		updatedAt: input.now,
+	});
+}
+
+export function createFollowUpInviteDmJob(input: {
+	sourceJob: DeliveryJobProps;
+	inviteLink: string;
+	planName?: string;
+	validUntil?: string;
+	now: Date;
+}): DeliveryJob {
+	return DeliveryJob.create({
+		id: crypto.randomUUID(),
+		idempotencyKey: `dm:${input.sourceJob.idempotencyKey}`,
+		kind: "send_invite_dm",
+		membershipId: input.sourceJob.membershipId,
+		userId: input.sourceJob.userId,
+		resourceId: input.sourceJob.resourceId,
+		payloadJson: JSON.stringify({
+			resourceId: input.sourceJob.resourceId,
+			inviteLink: input.inviteLink,
+			planName: input.planName,
+			validUntil: input.validUntil,
+		}),
+		status: "pending",
+		attemptCount: 0,
+		maxAttempts: 5,
+		nextAttemptAt: input.now,
+		fencingToken: 0,
+		createdAt: input.now,
+		updatedAt: input.now,
+	});
+}
+
+export function createRevokeAccessJob(input: {
+	idempotencyKey: string;
+	membershipId: string;
+	userId: string;
+	resourceId: string;
+	reason: string;
+	now: Date;
+}): DeliveryJob {
+	return DeliveryJob.create({
+		id: crypto.randomUUID(),
+		idempotencyKey: input.idempotencyKey,
+		kind: "revoke_access",
+		membershipId: input.membershipId,
+		userId: input.userId,
+		resourceId: input.resourceId,
+		payloadJson: JSON.stringify({
+			resourceId: input.resourceId,
+			reason: input.reason,
+		}),
+		status: "pending",
+		attemptCount: 0,
+		maxAttempts: 5,
+		nextAttemptAt: input.now,
+		fencingToken: 0,
+		createdAt: input.now,
+		updatedAt: input.now,
+	});
+}
+
+export function createNotificationDmJob(input: {
+	idempotencyKey: string;
+	membershipId: string;
+	userId: string;
+	templateKey: "expiring_soon" | "subscription_expired";
+	variables: Record<string, string>;
+	now: Date;
+}): DeliveryJob {
+	return DeliveryJob.create({
+		id: crypto.randomUUID(),
+		idempotencyKey: input.idempotencyKey,
+		kind: "send_notification_dm",
+		membershipId: input.membershipId,
+		userId: input.userId,
+		payloadJson: JSON.stringify({
+			templateKey: input.templateKey,
+			variables: input.variables,
+		}),
+		status: "pending",
+		attemptCount: 0,
+		maxAttempts: 5,
+		nextAttemptAt: input.now,
+		fencingToken: 0,
+		createdAt: input.now,
+		updatedAt: input.now,
+	});
+}

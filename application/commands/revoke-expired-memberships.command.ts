@@ -1,21 +1,36 @@
-import { Membership, DeliveryJob, hasEffectiveAccessTo } from "../../domain";
-import { runInTransaction } from "../features/unit-of-work.feature";
+import {
+	Membership,
+	partitionResourcesForRevocation,
+	createRevokeAccessJob,
+	createNotificationDmJob,
+} from "../../domain";
+import {
+	TransactionFeature,
+	runInTransaction,
+} from "../features/transaction.feature";
 import { getCurrentTime } from "../features/clock.feature";
+import { MembershipFeature } from "../features/membership.feature";
+import { DeliveryOutboxFeature } from "../features/delivery-outbox.feature";
 import { LoggingFeature } from "../features/logging.feature";
 
-/**
- * Command: Expire overdue memberships inside a transaction and enqueue
- * revoke_access DeliveryJobs ONLY for resources where the user no longer
- * holds effective access via any other active membership.
- */
 export const revokeExpiredMembershipsCommand = async (explicitNow?: Date) => {
+	const { lockUserResource } = TransactionFeature.use();
+	const {
+		findExpiredMemberships,
+		findMembershipById,
+		updateMembership,
+		findMembershipsByUserId,
+		appendMembershipAudit,
+	} = MembershipFeature.use();
+	const {
+		enqueueDeliveryJobIfNew,
+		appendDeliveryJobAudit,
+		recordNotificationIfNew,
+	} = DeliveryOutboxFeature.use();
 	const { logger } = LoggingFeature.use();
 
 	const now = explicitNow ?? (await getCurrentTime());
-
-	const expiredList = await runInTransaction(async (tx) =>
-		tx.memberships.findExpiredMemberships(now),
-	);
+	const expiredList = await findExpiredMemberships({ now });
 
 	const details: Array<{
 		membershipId: string;
@@ -29,8 +44,8 @@ export const revokeExpiredMembershipsCommand = async (explicitNow?: Date) => {
 
 	for (const candidate of expiredList) {
 		try {
-			const outcome = await runInTransaction(async (tx) => {
-				const fresh = await tx.memberships.findMembershipById(candidate.id);
+			const outcome = await runInTransaction(async () => {
+				const fresh = await findMembershipById({ id: candidate.id });
 				if (!fresh || fresh.status !== "active" || fresh.validUntil >= now) {
 					return null;
 				}
@@ -39,82 +54,69 @@ export const revokeExpiredMembershipsCommand = async (explicitNow?: Date) => {
 					a.id.localeCompare(b.id),
 				);
 				for (const resource of sortedResources) {
-					await tx.lockUserResource(fresh.userId, resource.id);
+					await lockUserResource({
+						userId: fresh.userId,
+						resourceId: resource.id,
+					});
 				}
 
 				const membership = Membership.create(fresh);
 				const previousValidUntil = membership.props.validUntil;
 				membership.actions.expire(now);
-				await tx.memberships.updateMembership(membership.props);
+				await updateMembership({ membership: membership.props });
 
-				const auditId = crypto.randomUUID();
-				await tx.memberships.appendAudit({
-					id: auditId,
-					membershipId: membership.id,
-					userId: membership.props.userId,
-					source: "expiration",
-					actorId: "system:expiration-worker",
-					reason: `Membership expired at ${previousValidUntil.toISOString()}`,
-					previousValidUntil,
-					newValidUntil: membership.props.validUntil,
-					createdAt: now,
+				await appendMembershipAudit({
+					entry: {
+						id: crypto.randomUUID(),
+						membershipId: membership.id,
+						userId: membership.props.userId,
+						source: "expiration",
+						actorId: "system:expiration-worker",
+						reason: `Membership expired at ${previousValidUntil.toISOString()}`,
+						previousValidUntil,
+						newValidUntil: membership.props.validUntil,
+						createdAt: now,
+					},
 				});
 
-				const allUserMemberships = await tx.memberships.findMembershipsByUserId(
-					membership.props.userId,
-				);
+				const allUserMemberships = await findMembershipsByUserId({
+					userId: membership.props.userId,
+				});
+				const { toRevoke, retained } = partitionResourcesForRevocation({
+					allUserMemberships,
+					userId: membership.props.userId,
+					targetResources: sortedResources,
+					now,
+				});
 
 				const enqueuedRevokeJobIds: string[] = [];
-				const retainedResourceIds: string[] = [];
-
-				for (const resource of sortedResources) {
-					if (
-						hasEffectiveAccessTo(
-							allUserMemberships,
-							membership.props.userId,
-							resource.id,
-							now,
-						)
-					) {
-						retainedResourceIds.push(resource.id);
-						continue;
-					}
-
-					const job = DeliveryJob.create({
-						id: crypto.randomUUID(),
+				for (const resource of toRevoke) {
+					const job = createRevokeAccessJob({
 						idempotencyKey: `expire:${membership.id}:${previousValidUntil.toISOString()}:${resource.id}`,
-						kind: "revoke_access",
 						membershipId: membership.id,
 						userId: membership.props.userId,
 						resourceId: resource.id,
-						payloadJson: JSON.stringify({
-							resourceId: resource.id,
-							reason: "expired",
-						}),
-						status: "pending",
-						attemptCount: 0,
-						maxAttempts: 5,
-						nextAttemptAt: now,
-						fencingToken: 0,
-						createdAt: now,
-						updatedAt: now,
+						reason: "expired",
+						now,
 					});
-					const enqueued = await tx.deliveryJobs.enqueueIfNew(job.props);
+					const enqueued = await enqueueDeliveryJobIfNew({ job: job.props });
 					if (enqueued.inserted) {
 						enqueuedRevokeJobIds.push(enqueued.job.id);
-						await tx.deliveryJobs.appendAudit({
-							id: crypto.randomUUID(),
-							jobId: enqueued.job.id,
-							action: "created",
-							actorId: "system:expiration-worker",
-							reason: "Membership expired",
-							createdAt: now,
+						await appendDeliveryJobAudit({
+							entry: {
+								id: crypto.randomUUID(),
+								jobId: enqueued.job.id,
+								action: "created",
+								actorId: "system:expiration-worker",
+								reason: "Membership expired",
+								createdAt: now,
+							},
 						});
 					}
 				}
 
 				const notifBucket = previousValidUntil.toISOString();
-				const shouldNotify = await tx.notifications.recordIfNew({
+				const shouldNotify = await recordNotificationIfNew({
 					membershipId: membership.id,
 					kind: "subscription_expired",
 					bucket: notifBucket,
@@ -122,30 +124,20 @@ export const revokeExpiredMembershipsCommand = async (explicitNow?: Date) => {
 				});
 
 				if (shouldNotify) {
-					const dmJob = DeliveryJob.create({
-						id: crypto.randomUUID(),
+					const dmJob = createNotificationDmJob({
 						idempotencyKey: `notify:${membership.id}:subscription_expired:${notifBucket}`,
-						kind: "send_notification_dm",
 						membershipId: membership.id,
 						userId: membership.props.userId,
-						payloadJson: JSON.stringify({
-							templateKey: "subscription_expired",
-							variables: {},
-						}),
-						status: "pending",
-						attemptCount: 0,
-						maxAttempts: 5,
-						nextAttemptAt: now,
-						fencingToken: 0,
-						createdAt: now,
-						updatedAt: now,
+						templateKey: "subscription_expired",
+						variables: {},
+						now,
 					});
-					await tx.deliveryJobs.enqueueIfNew(dmJob.props);
+					await enqueueDeliveryJobIfNew({ job: dmJob.props });
 				}
 
 				return {
 					enqueuedRevokeJobIds,
-					retainedResourceIds,
+					retainedResourceIds: retained.map((r) => r.id),
 				};
 			});
 

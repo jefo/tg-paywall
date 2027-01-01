@@ -1,5 +1,5 @@
 import { defineFeature, port } from "@sotajs/core";
-import type { MembershipDto } from "../paywall.dto";
+import type { MembershipDto, MembershipAuditEntryDto } from "../paywall.dto";
 
 export const MembershipFeature = defineFeature({
 	saveMembership: port<(input: { membership: MembershipDto }) => void>(),
@@ -13,4 +13,8 @@ export const MembershipFeature = defineFeature({
 	>(),
 	listAllMemberships: port<() => MembershipDto[]>(),
 	findExpiredMemberships: port<(input: { now: Date }) => MembershipDto[]>(),
+	appendMembershipAudit: port<(input: { entry: MembershipAuditEntryDto }) => void>(),
+	listMembershipAudit: port<
+		(input: { membershipId: string }) => MembershipAuditEntryDto[]
+	>(),
 });

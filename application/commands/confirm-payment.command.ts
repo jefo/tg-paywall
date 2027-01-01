@@ -2,12 +2,19 @@ import { z } from "zod";
 import {
 	PaymentOrder,
 	PaymentTransaction,
-	Membership,
 	Plan,
-	DeliveryJob,
+	provisionMembershipForPlan,
+	createIssueInviteJob,
 } from "../../domain";
-import { runInTransaction } from "../features/unit-of-work.feature";
+import {
+	TransactionFeature,
+	runInTransaction,
+} from "../features/transaction.feature";
 import { getCurrentTime } from "../features/clock.feature";
+import { PlanManagementFeature } from "../features/plan-management.feature";
+import { BillingFeature } from "../features/billing.feature";
+import { MembershipFeature } from "../features/membership.feature";
+import { DeliveryOutboxFeature } from "../features/delivery-outbox.feature";
 import { LoggingFeature } from "../features/logging.feature";
 
 const ConfirmPaymentInputSchema = z.object({
@@ -36,40 +43,51 @@ export interface ConfirmPaymentResult {
 }
 
 /**
- * Command: Atomically confirm a verified payment webhook.
- *
- * Executes entirely inside a single DB transaction (NO synchronous Telegram calls):
- *   1. Deduplicate webhook event (provider, eventId)
- *   2. Verify order & payment amount/currency via Money VO
- *   3. Record unique PaymentTransaction (provider, externalPaymentId)
- *   4. Upsert/extend Membership entitlement + MembershipAuditEntry
- *   5. Mark PaymentOrder paid
- *   6. Enqueue per-resource DeliveryJob(issue_invite) in Transactional Outbox
- *
- * Caller immediately acknowledges HTTP 200 OK; OutboxWorker delivers invites/DMs async.
+ * Orchestration command: atomically confirms a verified payment webhook
+ * using pure SotaJS Feature ports and domain aggregates/factories.
  */
 export const confirmPaymentCommand = async (
 	rawInput: ConfirmPaymentInput,
 ): Promise<ConfirmPaymentResult> => {
 	const input = ConfirmPaymentInputSchema.parse(rawInput);
+	const { lockUserResource } = TransactionFeature.use();
+	const { findPlanById } = PlanManagementFeature.use();
+	const {
+		findOrderById,
+		updateOrder,
+		insertOrFindTransactionByExternalId,
+		updateTransaction,
+		recordWebhookEventIfNew,
+		markWebhookEventProcessed,
+	} = BillingFeature.use();
+	const {
+		findMembershipById,
+		findMembershipByUserAndPlan,
+		saveMembership,
+		updateMembership,
+		appendMembershipAudit,
+	} = MembershipFeature.use();
+	const { enqueueDeliveryJobIfNew, appendDeliveryJobAudit } =
+		DeliveryOutboxFeature.use();
 	const { logger } = LoggingFeature.use();
 
-	const result = await runInTransaction(async (tx) => {
+	const result = await runInTransaction(async () => {
 		const now = await getCurrentTime();
 
-		// 1. Level-1 deduplication: webhook event (provider, eventId)
 		if (input.eventId) {
-			const recorded = await tx.webhooks.recordIfNew({
-				provider: input.provider,
-				eventId: input.eventId,
-				eventType: input.eventType,
-				payloadHash: input.payloadHash,
-				receivedAt: now,
+			const recorded = await recordWebhookEventIfNew({
+				event: {
+					provider: input.provider,
+					eventId: input.eventId,
+					eventType: input.eventType,
+					payloadHash: input.payloadHash,
+					receivedAt: now,
+				},
 			});
 			if (!recorded.inserted && recorded.event.processedAt) {
-				const existingOrder = await tx.orders.findOrderById(input.orderId);
+				const existingOrder = await findOrderById({ id: input.orderId });
 				const existingMembership = existingOrder?.membershipId
-					? await tx.memberships.findMembershipById(existingOrder.membershipId)
+					? await findMembershipById({ id: existingOrder.membershipId })
 					: null;
 				return {
 					success: true,
@@ -88,21 +106,15 @@ export const confirmPaymentCommand = async (
 			}
 		}
 
-		// 2. Load and validate PaymentOrder
-		const orderData = await tx.orders.findOrderById(input.orderId);
-		if (!orderData) {
-			throw new Error("Payment order not found");
-		}
+		const orderData = await findOrderById({ id: input.orderId });
+		if (!orderData) throw new Error("Payment order not found");
 		const order = PaymentOrder.create(orderData);
 		order.actions.assertPaymentMatches(input.paidAmount, input.paidCurrency);
 
-		const planData = await tx.plans.findPlanById(order.props.planId);
-		if (!planData) {
-			throw new Error("Plan not found");
-		}
+		const planData = await findPlanById({ id: order.props.planId });
+		if (!planData) throw new Error("Plan not found");
 		const plan = Plan.create(planData);
 
-		// 3. Level-2 deduplication: financial operation (provider, externalPaymentId)
 		const candidateTx = PaymentTransaction.create({
 			id: crypto.randomUUID(),
 			orderId: order.id,
@@ -114,13 +126,13 @@ export const confirmPaymentCommand = async (
 			createdAt: now,
 			updatedAt: now,
 		});
-		const txInsert = await tx.transactions.insertOrFindByExternalId(
-			candidateTx.props,
-		);
+		const txInsert = await insertOrFindTransactionByExternalId({
+			transaction: candidateTx.props,
+		});
 
 		if (!txInsert.inserted && txInsert.transaction.status === "succeeded") {
 			if (input.eventId) {
-				await tx.webhooks.markProcessed({
+				await markWebhookEventProcessed({
 					provider: input.provider,
 					eventId: input.eventId,
 					processedAt: now,
@@ -128,11 +140,11 @@ export const confirmPaymentCommand = async (
 				});
 			}
 			const existingMembership = order.props.membershipId
-				? await tx.memberships.findMembershipById(order.props.membershipId)
-				: await tx.memberships.findMembershipByUserAndPlan(
-						order.props.userId,
-						plan.id,
-					);
+				? await findMembershipById({ id: order.props.membershipId })
+				: await findMembershipByUserAndPlan({
+						userId: order.props.userId,
+						planId: plan.id,
+					});
 			return {
 				success: true,
 				alreadyPaid: true,
@@ -150,116 +162,89 @@ export const confirmPaymentCommand = async (
 		if (!txInsert.inserted && settledTx.status === "pending") {
 			const txAgg = PaymentTransaction.create(settledTx);
 			txAgg.actions.markSucceeded(now);
-			await tx.transactions.updateTransaction(txAgg.props);
+			await updateTransaction({ transaction: txAgg.props });
 			settledTx = txAgg.props;
 		}
 
-		// 4. Serialize concurrent access/revocation decisions per (userId, resourceId)
 		const sortedResources = [...plan.props.resources].sort((a, b) =>
 			a.id.localeCompare(b.id),
 		);
 		for (const resource of sortedResources) {
-			await tx.lockUserResource(order.props.userId, resource.id);
-		}
-
-		// 5. Upsert/extend Membership entitlement + business audit
-		const existingMembershipData =
-			await tx.memberships.findMembershipByUserAndPlan(
-				order.props.userId,
-				plan.id,
-			);
-
-		let membership: Membership;
-		let previousValidUntil: Date | undefined;
-
-		if (existingMembershipData) {
-			previousValidUntil = existingMembershipData.validUntil;
-			membership = Membership.create(existingMembershipData);
-			membership.actions.extend(plan.props.durationDays, {
-				resources: plan.props.resources,
-				planVersion: plan.props.version,
-				now,
-			});
-			await tx.memberships.updateMembership(membership.props);
-		} else {
-			membership = Membership.create({
-				id: crypto.randomUUID(),
-				userId: order.props.userId,
-				planId: plan.id,
-				planVersion: plan.props.version,
-				resources: plan.props.resources.map((r) => ({ ...r })),
-				status: "active",
-				validUntil: now,
-				createdAt: now,
-				updatedAt: now,
-			});
-			membership.actions.extend(plan.props.durationDays, {
-				resources: plan.props.resources,
-				planVersion: plan.props.version,
-				now,
-			});
-			await tx.memberships.saveMembership(membership.props);
-		}
-
-		await tx.memberships.appendAudit({
-			id: crypto.randomUUID(),
-			membershipId: membership.id,
-			userId: order.props.userId,
-			source: "payment",
-			actorId: `provider:${input.provider}`,
-			reason: `Payment confirmed (tx=${settledTx.id}, ext=${input.externalPaymentId})`,
-			previousValidUntil,
-			newValidUntil: membership.props.validUntil,
-			createdAt: now,
-		});
-
-		// 6. Mark PaymentOrder paid
-		if (order.props.status === "pending") {
-			order.actions.markPaid(settledTx.id, membership.id, now);
-			await tx.orders.updateOrder(order.props);
-		}
-
-		// 7. Enqueue per-resource DeliveryJob(issue_invite) in Transactional Outbox
-		const enqueuedJobIds: string[] = [];
-		for (const resource of sortedResources) {
-			const job = DeliveryJob.create({
-				id: crypto.randomUUID(),
-				idempotencyKey: `tx:${settledTx.id}:issue_invite:${resource.id}`,
-				kind: "issue_invite",
-				membershipId: membership.id,
+			await lockUserResource({
 				userId: order.props.userId,
 				resourceId: resource.id,
-				payloadJson: JSON.stringify({
-					resourceId: resource.id,
-					planName: plan.props.name,
-					validUntil: membership.props.validUntil.toISOString(),
-					inviteName: `tgp-${settledTx.id.slice(0, 8)}-${resource.id.slice(-6)}`,
-				}),
-				status: "pending",
-				attemptCount: 0,
-				maxAttempts: 5,
-				nextAttemptAt: now,
-				fencingToken: 0,
-				createdAt: now,
-				updatedAt: now,
 			});
-			const enqueued = await tx.deliveryJobs.enqueueIfNew(job.props);
+		}
+
+		const existingMembershipData = await findMembershipByUserAndPlan({
+			userId: order.props.userId,
+			planId: plan.id,
+		});
+		const provisioned = provisionMembershipForPlan({
+			existing: existingMembershipData,
+			userId: order.props.userId,
+			planId: plan.id,
+			planVersion: plan.props.version,
+			resources: plan.props.resources,
+			durationDays: plan.props.durationDays,
+			now,
+		});
+
+		if (provisioned.isNew) {
+			await saveMembership({ membership: provisioned.membership.props });
+		} else {
+			await updateMembership({ membership: provisioned.membership.props });
+		}
+
+		await appendMembershipAudit({
+			entry: {
+				id: crypto.randomUUID(),
+				membershipId: provisioned.membership.id,
+				userId: order.props.userId,
+				source: "payment",
+				actorId: `provider:${input.provider}`,
+				reason: `Payment confirmed (tx=${settledTx.id}, ext=${input.externalPaymentId})`,
+				previousValidUntil: provisioned.previousValidUntil,
+				newValidUntil: provisioned.membership.props.validUntil,
+				createdAt: now,
+			},
+		});
+
+		if (order.props.status === "pending") {
+			order.actions.markPaid(settledTx.id, provisioned.membership.id, now);
+			await updateOrder({ order: order.props });
+		}
+
+		const enqueuedJobIds: string[] = [];
+		for (const resource of sortedResources) {
+			const job = createIssueInviteJob({
+				idempotencyKey: `tx:${settledTx.id}:issue_invite:${resource.id}`,
+				membershipId: provisioned.membership.id,
+				userId: order.props.userId,
+				resourceId: resource.id,
+				planName: plan.props.name,
+				validUntil: provisioned.membership.props.validUntil,
+				inviteNamePrefix: `tgp-${settledTx.id.slice(0, 8)}`,
+				now,
+			});
+			const enqueued = await enqueueDeliveryJobIfNew({ job: job.props });
 			if (enqueued.inserted) {
 				enqueuedJobIds.push(enqueued.job.id);
-				await tx.deliveryJobs.appendAudit({
-					id: crypto.randomUUID(),
-					jobId: enqueued.job.id,
-					action: "created",
-					actorId: `provider:${input.provider}`,
-					reason: `Enqueued for transaction ${settledTx.id}`,
-					createdAt: now,
+				await appendDeliveryJobAudit({
+					entry: {
+						id: crypto.randomUUID(),
+						jobId: enqueued.job.id,
+						action: "created",
+						actorId: `provider:${input.provider}`,
+						reason: `Enqueued for transaction ${settledTx.id}`,
+						createdAt: now,
+					},
 				});
 			}
 		}
 
-		// 8. Mark webhook event processed
 		if (input.eventId) {
-			await tx.webhooks.markProcessed({
+			await markWebhookEventProcessed({
 				provider: input.provider,
 				eventId: input.eventId,
 				processedAt: now,
@@ -274,8 +259,8 @@ export const confirmPaymentCommand = async (
 			userId: order.props.userId,
 			orderId: order.id,
 			transactionId: settledTx.id,
-			membershipId: membership.id,
-			validUntil: membership.props.validUntil,
+			membershipId: provisioned.membership.id,
+			validUntil: provisioned.membership.props.validUntil,
 			enqueuedJobIds,
 		};
 	});

@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { Plan, MoneySchema, ResourceRefSchema } from "../../domain";
-import { runInTransaction } from "../features/unit-of-work.feature";
+import { runInTransaction } from "../features/transaction.feature";
 import { getCurrentTime } from "../features/clock.feature";
+import { PlanManagementFeature } from "../features/plan-management.feature";
 import { LoggingFeature } from "../features/logging.feature";
 
 const CreatePlanInputSchema = z
@@ -24,10 +25,11 @@ type CreatePlanInput = z.input<typeof CreatePlanInputSchema>;
 
 export const createPlanCommand = async (input: CreatePlanInput) => {
 	const data = CreatePlanInputSchema.parse(input);
+	const { findPlanByName, savePlan } = PlanManagementFeature.use();
 	const { logger } = LoggingFeature.use();
 
-	const plan = await runInTransaction(async (tx) => {
-		const existingPlan = await tx.plans.findPlanByName(data.name);
+	const plan = await runInTransaction(async () => {
+		const existingPlan = await findPlanByName({ name: data.name });
 		if (existingPlan) {
 			throw new Error(`Plan with name "${data.name}" already exists`);
 		}
@@ -48,7 +50,7 @@ export const createPlanCommand = async (input: CreatePlanInput) => {
 			updatedAt: now,
 		});
 
-		await tx.plans.savePlan(created.props);
+		await savePlan({ plan: created.props });
 		return created;
 	});
 
