@@ -26,10 +26,10 @@ export class SqliteMembershipAdapter
 				id TEXT PRIMARY KEY,
 				user_id TEXT NOT NULL,
 				plan_id TEXT NOT NULL,
+				plan_version INTEGER NOT NULL DEFAULT 1,
 				resources_json TEXT NOT NULL,
 				status TEXT NOT NULL,
 				valid_until TEXT NOT NULL,
-				invite_issued INTEGER NOT NULL DEFAULT 0,
 				revoke_reason TEXT,
 				created_at TEXT NOT NULL,
 				updated_at TEXT NOT NULL,
@@ -43,10 +43,10 @@ export class SqliteMembershipAdapter
 			id: row.id,
 			userId: row.user_id,
 			planId: row.plan_id,
+			planVersion: Number(row.plan_version ?? 1),
 			resources: JSON.parse(row.resources_json) as ResourceRefDto[],
 			status: row.status,
 			validUntil: new Date(row.valid_until),
-			inviteIssued: row.invite_issued === 1,
 			revokeReason: row.revoke_reason || undefined,
 			createdAt: new Date(row.created_at),
 			updatedAt: new Date(row.updated_at),
@@ -57,17 +57,17 @@ export class SqliteMembershipAdapter
 		this.db
 			.prepare(`
 				INSERT OR REPLACE INTO memberships
-				(id, user_id, plan_id, resources_json, status, valid_until, invite_issued, revoke_reason, created_at, updated_at)
+				(id, user_id, plan_id, plan_version, resources_json, status, valid_until, revoke_reason, created_at, updated_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`)
 			.run(
 				input.membership.id,
 				input.membership.userId,
 				input.membership.planId,
+				input.membership.planVersion,
 				JSON.stringify(input.membership.resources),
 				input.membership.status,
 				input.membership.validUntil.toISOString(),
-				input.membership.inviteIssued ? 1 : 0,
 				input.membership.revokeReason ?? null,
 				input.membership.createdAt.toISOString(),
 				input.membership.updatedAt.toISOString(),

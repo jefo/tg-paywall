@@ -15,6 +15,7 @@ export const PlanSchema = z.object({
 	price: MoneySchema,
 	durationDays: z.number().int().positive(),
 	resources: z.array(ResourceRefSchema).min(1),
+	version: z.number().int().positive().default(1),
 	createdAt: z.date(),
 	updatedAt: z.date(),
 });
@@ -35,18 +36,20 @@ export const Plan = createAggregate({
 		},
 	],
 	actions: {
-		updatePrice: (state, newPrice: Money) => {
+		updatePrice: (state, newPrice: Money, now: Date = new Date()) => {
 			const parsed = MoneySchema.parse(newPrice);
 			state.price = parsed;
-			state.updatedAt = new Date();
+			state.version += 1;
+			state.updatedAt = now;
 		},
-		addResource: (state, resource: ResourceRef) => {
+		addResource: (state, resource: ResourceRef, now: Date = new Date()) => {
 			const parsed = ResourceRefSchema.parse(resource);
 			if (state.resources.some((r) => r.id === parsed.id)) {
 				return;
 			}
 			state.resources.push(parsed);
-			state.updatedAt = new Date();
+			state.version += 1;
+			state.updatedAt = now;
 		},
 	},
 });

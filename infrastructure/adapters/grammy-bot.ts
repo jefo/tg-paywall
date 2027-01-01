@@ -80,11 +80,7 @@ export function createGrammyBot(token: string, adminId: number) {
 			}
 		}
 
-		const keyboard = new InlineKeyboard();
-		if (config.tmaUrl) {
-			keyboard.webApp("Open App", config.tmaUrl).row();
-		}
-		keyboard
+		const keyboard = new InlineKeyboard()
 			.text("📦 Plans", "list_tariffs")
 			.text("📅 My Subscription", "my_sub");
 
@@ -161,28 +157,21 @@ export function createGrammyBot(token: string, adminId: number) {
 		try {
 			const result = await confirmPaymentCommand({
 				orderId,
+				provider: "telegram_stars",
 				externalPaymentId: payment.telegram_payment_charge_id,
+				eventId: `telegram_stars:${payment.telegram_payment_charge_id}`,
+				eventType: "telegram.successful_payment",
+				paidAmount:
+					payment.currency === "XTR"
+						? payment.total_amount
+						: payment.total_amount / 100,
+				paidCurrency: payment.currency,
 			});
-			if (
-				result.success &&
-				!result.alreadyPaid &&
-				result.inviteLinks.length > 0
-			) {
-				const message = await getFormattedMessageQuery("payment_confirmed", {
-					expiresAt: result.validUntil.toLocaleDateString(),
-				});
-				const keyboard = new InlineKeyboard();
-				result.inviteLinks.forEach((item, idx) => {
-					const label =
-						result.inviteLinks.length === 1
-							? "➡ Request Channel Access"
-							: `➡ Request Access #${idx + 1}`;
-					keyboard.url(label, item.inviteLink).row();
-				});
-				await ctx.reply(message, {
-					parse_mode: "HTML",
-					reply_markup: keyboard,
-				});
+			if (result.success && !result.alreadyPaid) {
+				await ctx.reply(
+					`✅ Payment received! Your access is active until ${result.validUntil.toLocaleDateString()}. Preparing your invite link...`,
+					{ parse_mode: "HTML" },
+				);
 			}
 		} catch (e: unknown) {
 			const message = e instanceof Error ? e.message : String(e);
@@ -302,29 +291,16 @@ export function createGrammyBot(token: string, adminId: number) {
 			const res = await grantManualAccessCommand({
 				userId: targetUserId,
 				planId,
+				actorId: `admin:${ctx.from?.id ?? "unknown"}`,
+				reason: "admin_panel_manual_grant",
 			});
 			ctx.session.step = "idle";
 			ctx.session.grantTargetUserId = undefined;
 			const actionLabel = res.extended ? "extended" : "granted";
 			await ctx.reply(
-				`✅ Access ${actionLabel} for user <code>${targetUserId}</code> until ${res.validUntil.toLocaleDateString()}.`,
+				`✅ Access ${actionLabel} for user <code>${targetUserId}</code> until ${res.validUntil.toLocaleDateString()}.\nQueued ${res.enqueuedJobIds.length} invite delivery job(s).`,
 				{ parse_mode: "HTML" },
 			);
-			if (res.inviteLinks.length > 0) {
-				const keyboard = new InlineKeyboard();
-				res.inviteLinks.forEach((item, idx) => {
-					const label =
-						res.inviteLinks.length === 1
-							? "➡ Request Channel Access"
-							: `➡ Request Access #${idx + 1}`;
-					keyboard.url(label, item.inviteLink).row();
-				});
-				await bot.api.sendMessage(
-					targetUserId,
-					`🎁 You have been granted access until ${res.validUntil.toLocaleDateString()}.`,
-					{ reply_markup: keyboard },
-				);
-			}
 			await ctx.answerCallbackQuery();
 		} catch (e: unknown) {
 			const message = e instanceof Error ? e.message : String(e);

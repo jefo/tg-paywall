@@ -29,8 +29,7 @@ export class SqliteOrderAdapter
 				amount REAL NOT NULL,
 				currency TEXT NOT NULL,
 				status TEXT NOT NULL,
-				provider TEXT,
-				external_payment_id TEXT,
+				paid_transaction_id TEXT,
 				membership_id TEXT,
 				created_at TEXT NOT NULL,
 				updated_at TEXT NOT NULL
@@ -45,8 +44,7 @@ export class SqliteOrderAdapter
 			planId: row.plan_id,
 			money: { amount: Number(row.amount), currency: row.currency },
 			status: row.status,
-			provider: row.provider || undefined,
-			externalPaymentId: row.external_payment_id || undefined,
+			paidTransactionId: row.paid_transaction_id || undefined,
 			membershipId: row.membership_id || undefined,
 			createdAt: new Date(row.created_at),
 			updatedAt: new Date(row.updated_at),
@@ -57,8 +55,8 @@ export class SqliteOrderAdapter
 		this.db
 			.prepare(`
 				INSERT OR REPLACE INTO payment_orders
-				(id, user_id, plan_id, amount, currency, status, provider, external_payment_id, membership_id, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				(id, user_id, plan_id, amount, currency, status, paid_transaction_id, membership_id, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`)
 			.run(
 				input.order.id,
@@ -67,8 +65,7 @@ export class SqliteOrderAdapter
 				input.order.money.amount,
 				input.order.money.currency,
 				input.order.status,
-				input.order.provider ?? null,
-				input.order.externalPaymentId ?? null,
+				input.order.paidTransactionId ?? null,
 				input.order.membershipId ?? null,
 				input.order.createdAt.toISOString(),
 				input.order.updatedAt.toISOString(),

@@ -1,13 +1,13 @@
 /**
  * TG Paywall: Main Entry Point
  *
- * - If BOT_TOKEN is set: starts the real grammY bot, verified payment webhook server,
- *   and periodic expired-membership revocation + pre-expiration reminder worker.
+ * - If BOT_TOKEN is set: starts the grammY bot, fail-closed payment webhook server
+ *   (fast 200 OK after atomic DB commit), Transactional Outbox delivery worker,
+ *   and periodic expiration + pre-expiration reminder scheduler.
  * - Otherwise: runs a local console simulation.
  */
 
 import "./paywall.composition";
-import { InlineKeyboard } from "grammy";
 import type { FeaturePorts } from "@sotajs/core";
 import { getConfig } from "./config";
 import { TelegramPaywallBot } from "./infrastructure/adapters/telegram-bot";
@@ -20,9 +20,9 @@ import { TelegramFeature } from "./application/features/telegram.feature";
 import { core } from "./paywall.composition";
 import {
 	confirmPaymentCommand,
-	getFormattedMessageQuery,
+	processOutboxBatchCommand,
 	revokeExpiredMembershipsCommand,
-	findExpiringMembershipsQuery,
+	enqueueExpiringRemindersCommand,
 } from "./application";
 
 async function run() {
@@ -31,6 +31,7 @@ async function run() {
 	if (config.botToken) {
 		console.log(`🚀 Starting ${config.appName} (grammY)...`);
 		const bot = createGrammyBot(config.botToken, config.adminId);
+		const workerId = `worker-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
 
 		const server = Bun.serve({
 			port: config.webhookPort,
@@ -46,37 +47,21 @@ async function run() {
 						const verified = await verifyAndParsePaymentWebhook(req, config);
 						const result = await confirmPaymentCommand({
 							orderId: verified.orderId,
+							provider: verified.provider,
 							externalPaymentId: verified.externalPaymentId,
+							eventId: verified.eventId,
+							eventType: verified.eventType,
+							payloadHash: verified.payloadHash,
 							paidAmount: verified.paidAmount,
 							paidCurrency: verified.paidCurrency,
 						});
 
-						if (
-							result.success &&
-							!result.alreadyPaid &&
-							result.inviteLinks.length > 0
-						) {
-							const message = await getFormattedMessageQuery(
-								"payment_confirmed",
-								{ expiresAt: result.validUntil.toLocaleDateString() },
-							);
-							const keyboard = new InlineKeyboard();
-							result.inviteLinks.forEach((item, idx) => {
-								const label =
-									result.inviteLinks.length === 1
-										? "➡ Request Channel Access"
-										: `➡ Request Access #${idx + 1}`;
-								keyboard.url(label, item.inviteLink).row();
-							});
-							await bot.api.sendMessage(result.userId, message, {
-								parse_mode: "HTML",
-								reply_markup: keyboard,
-							});
-						}
-
+						// Acknowledge immediately after atomic DB commit; Outbox worker handles Telegram delivery asynchronously.
 						return Response.json({
 							ok: true,
-							alreadyPaid: Boolean(result.alreadyPaid),
+							alreadyPaid: result.alreadyPaid,
+							duplicateEvent: result.duplicateEvent,
+							enqueuedJobs: result.enqueuedJobIds.length,
 						});
 					} catch (e: unknown) {
 						const status = e instanceof WebhookVerificationError ? 401 : 400;
@@ -92,49 +77,39 @@ async function run() {
 
 		console.log(`📡 Webhook server listening on port ${server.port}`);
 
-		// Background expiration & reminder worker
-		const remindedKeys = new Set<string>();
+		// Background Transactional Outbox delivery worker
+		let outboxRunning = false;
+		const runOutboxTick = async () => {
+			if (outboxRunning) return;
+			outboxRunning = true;
+			try {
+				await processOutboxBatchCommand({ workerId });
+			} catch (e: unknown) {
+				const msg = e instanceof Error ? e.message : String(e);
+				console.error(`[OUTBOX] Worker error: ${msg}`);
+			} finally {
+				outboxRunning = false;
+			}
+		};
+		const outboxTimer = setInterval(runOutboxTick, config.outboxPollIntervalMs);
+		console.log(
+			`📦 Outbox worker (${workerId}) polling every ${config.outboxPollIntervalMs}ms`,
+		);
+
+		// Background expiration & persistent reminder scheduler
 		const runExpirationCheck = async () => {
 			try {
 				const stats = await revokeExpiredMembershipsCommand();
 				if (stats.processedCount > 0) {
 					console.log(
-						`[EXPIRATION] Processed ${stats.processedCount}, revoked ${stats.revokedCount}`,
+						`[EXPIRATION] Processed ${stats.processedCount}, expired ${stats.expiredCount}`,
 					);
-					for (const detail of stats.details) {
-						try {
-							const expiredMsg = await getFormattedMessageQuery(
-								"subscription_expired",
-							);
-							await bot.api.sendMessage(detail.userId, expiredMsg, {
-								parse_mode: "HTML",
-							});
-						} catch (dmErr: unknown) {
-							const dmMsg =
-								dmErr instanceof Error ? dmErr.message : String(dmErr);
-							console.warn(
-								`[EXPIRATION] Could not notify ${detail.userId}: ${dmMsg}`,
-							);
-						}
-					}
 				}
-
-				const reminders = await findExpiringMembershipsQuery({ withinDays: 3 });
-				for (const reminder of reminders) {
-					const key = `${reminder.membershipId}:${reminder.daysLeft}`;
-					if (remindedKeys.has(key)) continue;
-					try {
-						await bot.api.sendMessage(reminder.userId, reminder.message, {
-							parse_mode: "HTML",
-						});
-						remindedKeys.add(key);
-					} catch (dmErr: unknown) {
-						const dmMsg =
-							dmErr instanceof Error ? dmErr.message : String(dmErr);
-						console.warn(
-							`[REMINDER] Could not notify ${reminder.userId}: ${dmMsg}`,
-						);
-					}
+				const rem = await enqueueExpiringRemindersCommand({ withinDays: 3 });
+				if (rem.enqueuedJobIds.length > 0) {
+					console.log(
+						`[REMINDER] Enqueued ${rem.enqueuedJobIds.length} expiring-soon DM(s)`,
+					);
 				}
 			} catch (e: unknown) {
 				const message = e instanceof Error ? e.message : String(e);
@@ -146,7 +121,7 @@ async function run() {
 			config.expirationIntervalMs,
 		);
 		console.log(
-			`⏰ Expiration worker scheduled every ${Math.round(config.expirationIntervalMs / 1000)}s`,
+			`⏰ Expiration scheduler running every ${Math.round(config.expirationIntervalMs / 1000)}s`,
 		);
 
 		bot.start({
@@ -154,6 +129,7 @@ async function run() {
 		});
 
 		const shutdown = () => {
+			clearInterval(outboxTimer);
 			clearInterval(expirationTimer);
 			server.stop();
 			bot.stop();
@@ -178,6 +154,10 @@ async function runSimulation() {
 				console.log(
 					`[SIM] Revoked access for ${input.userId} from ${input.resourceId}`,
 				);
+			},
+			async sendDirectMessage(input: { userId: string; html: string }) {
+				console.log(`[SIM DM -> ${input.userId}]: ${input.html}`);
+				return { messageId: 1 };
 			},
 		} satisfies FeaturePorts<typeof TelegramFeature>,
 	});

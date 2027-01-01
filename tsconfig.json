@@ -16,6 +16,8 @@
   },
   "include": [
     "*.ts",
+    "types/**/*.d.ts",
+    "cli/**/*.ts",
     "domain/**/*.ts",
     "application/**/*.ts",
     "infrastructure/**/*.ts",

@@ -7,7 +7,7 @@ export class PaymentOrderPaidEvent implements IDomainEvent {
 		public readonly aggregateId: string,
 		public readonly userId: string,
 		public readonly planId: string,
-		public readonly externalPaymentId: string,
+		public readonly transactionId: string,
 		public readonly timestamp: Date = new Date(),
 	) {}
 }
@@ -20,14 +20,19 @@ export class PaymentOrderRefundedEvent implements IDomainEvent {
 	) {}
 }
 
+/**
+ * PaymentOrder represents the user's intention to purchase a specific Plan
+ * at a locked price/currency. Provider-specific payment attempts live in
+ * PaymentTransaction so a failed attempt with provider A does not block
+ * completing the same order with provider B.
+ */
 export const PaymentOrderSchema = z.object({
 	id: z.string().uuid(),
 	userId: z.string().min(1),
 	planId: z.string().uuid(),
 	money: MoneySchema,
-	status: z.enum(["pending", "paid", "failed", "refunded"]),
-	provider: z.string().optional(),
-	externalPaymentId: z.string().optional(),
+	status: z.enum(["pending", "paid", "cancelled", "expired", "refunded"]),
+	paidTransactionId: z.string().uuid().optional(),
 	membershipId: z.string().uuid().optional(),
 	createdAt: z.date(),
 	updatedAt: z.date(),
@@ -40,8 +45,8 @@ export const PaymentOrder = createAggregate({
 	schema: PaymentOrderSchema,
 	invariants: [
 		(props) => {
-			if (props.status === "paid" && !props.externalPaymentId) {
-				throw new Error("Paid order must record externalPaymentId");
+			if (props.status === "paid" && !props.paidTransactionId) {
+				throw new Error("Paid order must reference a PaymentTransaction");
 			}
 		},
 	],
@@ -83,7 +88,7 @@ export const PaymentOrder = createAggregate({
 
 		markPaid: (
 			state,
-			externalPaymentId: string,
+			transactionId: string,
 			membershipId: string,
 			now: Date = new Date(),
 		) => {
@@ -93,7 +98,7 @@ export const PaymentOrder = createAggregate({
 				);
 			}
 			state.status = "paid";
-			state.externalPaymentId = externalPaymentId;
+			state.paidTransactionId = transactionId;
 			state.membershipId = membershipId;
 			state.updatedAt = now;
 
@@ -102,19 +107,25 @@ export const PaymentOrder = createAggregate({
 					state.id,
 					state.userId,
 					state.planId,
-					externalPaymentId,
+					transactionId,
 					now,
 				),
 			};
 		},
 
-		markFailed: (state, now: Date = new Date()) => {
+		cancel: (state, now: Date = new Date()) => {
 			if (state.status !== "pending") {
-				throw new Error(
-					`Cannot mark order as failed from state: ${state.status}`,
-				);
+				throw new Error(`Cannot cancel order from state: ${state.status}`);
 			}
-			state.status = "failed";
+			state.status = "cancelled";
+			state.updatedAt = now;
+		},
+
+		expire: (state, now: Date = new Date()) => {
+			if (state.status !== "pending") {
+				throw new Error(`Cannot expire order from state: ${state.status}`);
+			}
+			state.status = "expired";
 			state.updatedAt = now;
 		},
 

@@ -3,6 +3,7 @@ import {
 	createPlanCommand,
 	createOrderCommand,
 	confirmPaymentCommand,
+	processOutboxBatchCommand,
 	listPlansQuery,
 	findActiveMembershipByUserIdQuery,
 } from "../../application";
@@ -88,15 +89,21 @@ export class TelegramPaywallBot {
 	async simulatePaymentWebhook(orderId: string) {
 		console.log(`\n🌐 Webhook: Payment received for ${orderId}`);
 
+		const extId = `ext_${Math.random().toString(36).substring(7)}`;
 		const result = await confirmPaymentCommand({
 			orderId,
-			externalPaymentId: `ext_${Math.random().toString(36).substring(7)}`,
+			provider: "mock",
+			externalPaymentId: extId,
+			eventId: `sim:${extId}`,
 		});
 
-		const link = result.inviteLinks[0]?.inviteLink || "";
+		// Process issue_invite -> send_invite_dm outbox jobs
+		await processOutboxBatchCommand({ workerId: "sim-worker" });
+		await processOutboxBatchCommand({ workerId: "sim-worker" });
+
 		return {
 			userId: result.userId,
-			message: `✅ Payment confirmed!\n\n🎉 Membership active until: ${result.validUntil.toLocaleDateString()}\n🔗 Invite link: ${link}`,
+			message: `✅ Payment confirmed!\n\n🎉 Membership active until: ${result.validUntil.toLocaleDateString()}\n📦 Outbox jobs enqueued: ${result.enqueuedJobIds.length}`,
 		};
 	}
 }

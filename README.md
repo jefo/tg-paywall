@@ -1,98 +1,107 @@
 # TG Paywall
 
-**Open-source Telegram subscription bot for private channels — built for freelancers and agencies who deploy paid communities for clients.**
+**Open-source subscription and access-control engine for private Telegram communities.**
 
-Handles the full subscription lifecycle: **payment → one-time join-request invite → automatic approval → expiration check → kick (without permanent ban) so users can renew anytime.**
+**Payment is not access.** TG Paywall separates financial facts (`PaymentOrder` / `PaymentTransaction`), business entitlements (`Membership` with resource snapshots and effective-access rules), and asynchronous Telegram synchronization (`DeliveryJob` Transactional Outbox) so retries, duplicate webhooks, and Telegram outages never corrupt billing or access state.
 
 ```text
-Subscriber clicks "Pay" → Payment verified (webhook signature / Telegram Stars)
-→ Subscription activated → Bot sends join-request invite link
-→ Bot auto-approves join request → Background worker expires & kicks overdue users
+Verified Webhook (HMAC / MD5 / Stripe 5m window)
+  → Single DB Transaction:
+      1. Deduplicate event (provider, event_id)
+      2. Record unique PaymentTransaction (provider, external_payment_id)
+      3. Upsert/extend Membership entitlement + MembershipAuditEntry
+      4. Enqueue DeliveryJob(issue_invite) per resource in Transactional Outbox
+  → Return HTTP 200 OK immediately (zero synchronous Telegram calls)
+  → Outbox Worker (claim + lease + fencing token + backoff/retry_after):
+      issue_invite → chains send_invite_dm (DM retries never re-mint links)
+      revoke_access → re-checks effective access under lock → ban + unban(only_if_banned: true)
 ```
+
+---
 
 ## Quick Start
 
-### 1. Local Simulation (no bot token needed)
+### 1. Local Simulation (zero secrets)
 
 ```bash
-git clone <your-repo-url> tg-paywall
-cd tg-paywall
 bun install
 bun run start
 ```
 
-### 2. Run a Real Bot
+### 2. Real Bot (SQLite default, zero-config single node)
 
 ```bash
 cp .env.example .env
-# Set BOT_TOKEN, ADMIN_ID, APP_NAME, DEFAULT_CURRENCY, and PAYMENT_PROVIDER
+# Set BOT_TOKEN, ADMIN_ID, PAYMENT_PROVIDER, and provider secrets
 bun run start
 ```
 
-### 3. Docker Compose (recommended for client deployments)
+### 3. Multi-Instance / Managed Cloud (PostgreSQL)
 
 ```bash
-cp .env.example .env
-docker compose up -d --build
-curl http://localhost:4000/health
+DATABASE_TYPE=postgres DATABASE_URL=postgres://user:pass@host:5432/tg_paywall bun run start
 ```
 
-See [docs/CLIENT_HANDOVER.md](docs/CLIENT_HANDOVER.md) for the complete freelancer deployment and handover checklist, [INVARIANTS.md](INVARIANTS.md) for our business-invariant release gate, and [docs/USE_CASES_AND_CJM.md](docs/USE_CASES_AND_CJM.md) for CJM and feature parity vs. analogous services.
+SQLite is the default for single-community deployments; PostgreSQL (`PostgresUnitOfWork`) passes the exact same `storage-contract.test.ts` and uses `FOR UPDATE SKIP LOCKED` + `pg_advisory_xact_lock` for safe multi-instance execution.
 
-## Vibe-Code Your Own Bot (AI-Ready)
+---
 
-This repo is built to be customized safely with **Claude Code, Cursor, Codex, or Antigravity** — without turning into AI spaghetti:
+## Payment & Platform Policy (v1)
 
-1. Clone the repo and open it in your AI coding tool (it reads [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) automatically).
-2. Pick a ready-made prompt from [docs/AI_PROMPTS.md](docs/AI_PROMPTS.md) (brand & translate, add CryptoBot/Tribute, add promo codes, CRM webhook, CSV export).
-3. Run `bun run typecheck && bun test` (~90 ms) — the domain boundaries and invariant tests immediately catch any broken payment or access logic.
+- **Telegram Stars (`XTR`)** — built-in native payment flow for selling digital access inside Telegram (`Money` VO handles zero-decimal `XTR` 1:1).
+- **Hosted Checkout Adapters** (`stripe`, `yookassa`, `robokassa`, `prodamus`, `mock`) — available for external sales channels where compatible with Telegram and provider terms; fail-closed signature verification in `infrastructure/webhook-verifier.ts`.
+- **No custom card collection & no TMA checkout in v1** — intentionally omitted so v1 stays focused on reliable billing, entitlement, and access synchronization.
 
-## Features
+---
 
-- **White-label by default** — configure `APP_NAME`, `DEFAULT_CURRENCY`, `PAYMENT_RETURN_URL`, and live `/admin` message templates without editing code.
-- **Secure join-request gating** — creates join-request invite links and auto-approves only paid, active subscribers.
-- **Re-subscribable expiration** — background worker removes expired users via `banChatMember` + `unbanChatMember (only_if_banned: true)`, so they are kicked without a permanent ban.
-- **Fail-closed webhook verification** — centralized signature verification in `infrastructure/webhook-verifier.ts` using `crypto.timingSafeEqual` (Stripe, YooKassa, Robokassa, Prodamus, Mock).
-- **Idempotent payment confirmation** — duplicate webhook retries are safely ignored instead of failing.
-- **Database flexibility** — zero-config SQLite by default (`DATABASE_TYPE=sqlite`), optional PostgreSQL (`DATABASE_TYPE=postgres`).
-- **Multiple payment providers**:
-  - `telegram_stars` (native XTR payments, zero external setup or webhook needed)
-  - `stripe` (Checkout Sessions + `Stripe-Signature` HMAC verification)
-  - `yookassa` (API payments + shared-secret or API status verification)
-  - `robokassa` (MD5 `SignatureValue` verification)
-  - `prodamus` (HMAC-SHA256 `Sign` verification)
-  - `mock` (local development with HMAC-SHA256 `X-Signature`)
+## Operations & Diagnostics CLI
 
-## Architecture
+```bash
+# Inspect all layers for a user (orders, transactions, memberships + audit, delivery jobs + audit)
+bun run ops inspect <userId>
 
-Hexagonal Architecture (Ports & Adapters), DDD, and CQRS on vendored `@sotajs/core`:
+# List dead / unknown / retry_wait outbox jobs
+bun run ops jobs dead,unknown
+
+# Replay a dead job with operator audit (refuses 'unknown' unless --force-unknown after reconciliation)
+bun run ops replay <jobId> --actor ops:alice --reason "user unblocked bot"
+
+# Resolve an 'unknown' job after external reconciliation
+bun run ops resolve <jobId> --actor ops:alice --reason "verified invite link exists in channel"
+```
+
+---
+
+## Architecture & Cost of Change
+
+Hexagonal Architecture (Ports & Adapters), DDD, and Transactional Outbox on vendored `@sotajs/core`:
 
 ```text
-domain/                 # Money VO, Plan (multi-resource), PaymentOrder (Billing), Membership (Access FSM)
+domain/                 # Clock, Money VO, Plan (versioned multi-resource), PaymentOrder, PaymentTransaction,
+                        # ProcessedWebhookEvent, Membership (effective access + audit), DeliveryJob (fencing + lease FSM)
 application/
-  commands/             # createPlan, createOrder, confirmPayment, grantManualAccess, revokeMembership, revokeExpiredMemberships
-  queries/              # listPlans, findActiveMembership, listActiveMemberships, findExpiringMemberships, checkAccess, getFormattedMessage
-  features/             # DI port definitions (PlanManagement, Billing, Membership, Payment, Telegram, Logging, Messaging)
+  commands/             # createPlan, createOrder, recordFailedPaymentAttempt, confirmPayment, grantManualAccess,
+                        # revokeMembership, revokeExpiredMemberships, enqueueExpiringReminders, operatorReplay/Resolve
+  workers/              # outbox-worker.ts (lease recovery, fencing, retry_after, backoff+jitter, effective-access recheck)
+  queries/              # listPlans, checkAccess, inspectUserAccess, listProblematicDeliveryJobs, ...
+  ports/                # storage.port.ts (PaywallTransactionPort + repository contracts)
 infrastructure/
-  adapters/             # SQLite (Plan/Order/Membership/Template), grammY, Telegram API, Payment Providers
-  webhook-verifier.ts   # Strict HMAC/MD5/API webhook verification
-config.ts               # Centralized env/white-label config
-paywall.composition.ts  # Composition root (DI wiring)
-index.ts                # Main entrypoint (bot + webhook server + expiration/reminder worker)
-payment-handler.ts      # Serverless payment webhook entrypoint
-handler.ts              # Serverless Telegram webhook entrypoint
+  adapters/             # SqliteUnitOfWork, PostgresUnitOfWork, RealTelegramAdapter, Payment Providers, grammY
+  webhook-verifier.ts   # Fail-closed HMAC/MD5/Stripe-Signature verification + event normalization
+cli/ops.ts              # Operator inspection, replay, and reconciliation CLI
+artifacts/              # Deterministic failure-recovery-trace.json generated by e2e.integration.test.ts
 ```
 
-## Development
+---
+
+## Verification & Release Gate
 
 ```bash
-bun run typecheck   # TypeScript strict check
-bun test            # Domain, SQLite adapter, webhook security & Telegram adapter tests
+bun run typecheck   # Strict TypeScript check
+bun test            # Domain, webhook/provider contracts, SQLite (+ PostgreSQL if TEST_DATABASE_URL set), E2E & trace export
 ```
 
-## Contributing
-
-Contributions welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for how to add a payment adapter or submit a PR.
+See [INVARIANTS.md](INVARIANTS.md) for the full business-invariant release gate (`I1–I6` automated, `I7` manual Telegram smoke check) and [AGENTS.md](AGENTS.md) for AI-assisted development rules.
 
 ## License
 

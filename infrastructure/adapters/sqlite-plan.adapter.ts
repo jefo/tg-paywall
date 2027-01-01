@@ -45,6 +45,7 @@ export class SqlitePlanAdapter
 			},
 			durationDays: Number(row.duration_days),
 			resources: JSON.parse(row.resources_json) as ResourceRefDto[],
+			version: Number(row.version ?? 1),
 			createdAt: new Date(row.created_at),
 			updatedAt: new Date(row.updated_at),
 		};

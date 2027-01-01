@@ -3,6 +3,9 @@ import type { AppConfig } from "../config";
 
 export interface VerifiedPaymentWebhook {
 	provider: "stripe" | "yookassa" | "robokassa" | "prodamus" | "mock";
+	eventId: string;
+	eventType: string;
+	payloadHash: string;
 	orderId: string;
 	externalPaymentId: string;
 	paidAmount?: number;
@@ -21,6 +24,10 @@ function safeEqualHexOrUtf8(a: string, b: string): boolean {
 	const bufB = Buffer.from(b);
 	if (bufA.length !== bufB.length) return false;
 	return timingSafeEqual(bufA, bufB);
+}
+
+function hashPayload(rawBody: string): string {
+	return createHash("sha256").update(rawBody).digest("hex");
 }
 
 /**
@@ -117,8 +124,10 @@ export async function verifyAndParsePaymentWebhook(
 		| "prodamusSecret"
 	>,
 	fetchImpl: typeof fetch = fetch,
+	options: { nowSeconds?: number } = {},
 ): Promise<VerifiedPaymentWebhook> {
 	const rawBody = await req.text();
+	const payloadHash = hashPayload(rawBody);
 	const contentType = req.headers.get("content-type") || "";
 
 	let body: Record<string, any>;
@@ -145,6 +154,7 @@ export async function verifyAndParsePaymentWebhook(
 				rawBody,
 				req.headers.get("stripe-signature"),
 				config.stripeWebhookSecret,
+				{ nowSeconds: options.nowSeconds },
 			)
 		) {
 			throw new WebhookVerificationError("Invalid Stripe signature");
@@ -155,12 +165,17 @@ export async function verifyAndParsePaymentWebhook(
 		if (!orderId) {
 			throw new WebhookVerificationError("Missing orderId in Stripe event");
 		}
+		const externalPaymentId = String(body.data?.object?.id || body.id || "");
+		const eventId = String(body.id || `stripe:${externalPaymentId}`);
 		const amountTotal = body.data?.object?.amount_total;
 		const currency = body.data?.object?.currency;
 		return {
 			provider: "stripe",
+			eventId,
+			eventType: String(body.type),
+			payloadHash,
 			orderId: String(orderId),
-			externalPaymentId: String(body.data?.object?.id || body.id || ""),
+			externalPaymentId,
 			paidAmount:
 				typeof amountTotal === "number" ? amountTotal / 100 : undefined,
 			paidCurrency:
@@ -224,6 +239,9 @@ export async function verifyAndParsePaymentWebhook(
 		const currencyVal = body.object?.amount?.currency;
 		return {
 			provider: "yookassa",
+			eventId: String(body.id || `yookassa:${body.event}:${paymentId}`),
+			eventType: String(body.event),
+			payloadHash,
 			orderId: String(orderId),
 			externalPaymentId: String(paymentId),
 			paidAmount: Number.isFinite(amountVal) ? amountVal : undefined,
@@ -241,10 +259,14 @@ export async function verifyAndParsePaymentWebhook(
 			throw new WebhookVerificationError("Invalid Robokassa signature");
 		}
 		const amountVal = Number.parseFloat(String(body.OutSum));
+		const externalPaymentId = String(body.InvId || "");
 		return {
 			provider: "robokassa",
+			eventId: `robokassa:${externalPaymentId}:${body.shp_orderId}`,
+			eventType: "payment.succeeded",
+			payloadHash,
 			orderId: String(body.shp_orderId),
-			externalPaymentId: String(body.InvId || ""),
+			externalPaymentId,
 			paidAmount: Number.isFinite(amountVal) ? amountVal : undefined,
 		};
 	}
@@ -264,10 +286,14 @@ export async function verifyAndParsePaymentWebhook(
 			throw new WebhookVerificationError("Invalid Prodamus signature");
 		}
 		const amountVal = Number.parseFloat(String(body.out_sum));
+		const externalPaymentId = String(body.payment_id || body.order_id);
 		return {
 			provider: "prodamus",
+			eventId: `prodamus:${externalPaymentId}:${body.order_id}`,
+			eventType: "payment.succeeded",
+			payloadHash,
 			orderId: String(body.order_id),
-			externalPaymentId: String(body.order_id),
+			externalPaymentId,
 			paidAmount: Number.isFinite(amountVal) ? amountVal : undefined,
 		};
 	}
@@ -288,10 +314,17 @@ export async function verifyAndParsePaymentWebhook(
 		) {
 			throw new WebhookVerificationError("Invalid webhook signature");
 		}
+		const externalPaymentId = String(
+			body.externalPaymentId || `mock_${body.orderId}`,
+		);
+		const eventId = String(body.eventId || `mock:${externalPaymentId}`);
 		return {
 			provider: "mock",
+			eventId,
+			eventType: String(body.eventType || "payment.succeeded"),
+			payloadHash,
 			orderId: String(body.orderId),
-			externalPaymentId: String(body.externalPaymentId || `mock_${Date.now()}`),
+			externalPaymentId,
 			paidAmount:
 				typeof body.paidAmount === "number" ? body.paidAmount : undefined,
 			paidCurrency:

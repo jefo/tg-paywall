@@ -9,6 +9,7 @@ import {
 /**
  * Serverless Entry Point for Payment Webhooks (Stripe, YooKassa, Robokassa, Prodamus).
  * Rejects any payload with a missing or invalid signature (HTTP 401).
+ * Commits payment + entitlement + outbox jobs atomically and returns 200 OK immediately.
  */
 export const handler = async (req: Request) => {
 	if (req.method !== "POST") {
@@ -21,14 +22,20 @@ export const handler = async (req: Request) => {
 
 		const result = await confirmPaymentCommand({
 			orderId: verified.orderId,
+			provider: verified.provider,
 			externalPaymentId: verified.externalPaymentId,
+			eventId: verified.eventId,
+			eventType: verified.eventType,
+			payloadHash: verified.payloadHash,
 			paidAmount: verified.paidAmount,
 			paidCurrency: verified.paidCurrency,
 		});
 
 		return Response.json({
 			ok: true,
-			alreadyPaid: Boolean(result.alreadyPaid),
+			alreadyPaid: result.alreadyPaid,
+			duplicateEvent: result.duplicateEvent,
+			enqueuedJobs: result.enqueuedJobIds.length,
 		});
 	} catch (e: unknown) {
 		const status = e instanceof WebhookVerificationError ? 401 : 400;

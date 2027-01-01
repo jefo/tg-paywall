@@ -1,3 +1,5 @@
+export * from "./adapters/sqlite-unit-of-work";
+export * from "./adapters/postgres-unit-of-work";
 export * from "./adapters/sqlite-plan.adapter";
 export * from "./adapters/sqlite-order.adapter";
 export * from "./adapters/sqlite-membership.adapter";

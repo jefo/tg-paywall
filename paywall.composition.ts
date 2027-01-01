@@ -1,10 +1,13 @@
 /**
  * TG Paywall: Composition Root
  *
- * Uses SQLite by default for zero-config single-node deployments.
+ * Uses SQLite by default for zero-config single-node deployments,
+ * and supports PostgreSQL (DATABASE_TYPE=postgres + DATABASE_URL)
+ * for multi-instance and managed cloud deployments.
  */
 
 import { defineCore } from "@sotajs/core";
+import { SystemClock } from "./domain";
 import {
 	PlanManagementFeature,
 	BillingFeature,
@@ -13,12 +16,13 @@ import {
 	TelegramFeature,
 	LoggingFeature,
 	MessagingFeature,
+	UnitOfWorkFeature,
+	ClockFeature,
+	type PaywallTransactionPort,
 } from "./application";
 import {
-	SqlitePlanAdapter,
-	SqliteOrderAdapter,
-	SqliteMembershipAdapter,
-	SqliteTemplateAdapter,
+	SqliteUnitOfWork,
+	PostgresUnitOfWork,
 	MockPaymentAdapter,
 	TelegramNativePaymentAdapter,
 	YookassaPaymentAdapter,
@@ -33,6 +37,8 @@ import { getConfig } from "./config";
 const config = getConfig();
 
 export const core = defineCore({
+	uow: UnitOfWorkFeature,
+	clock: ClockFeature,
 	plans: PlanManagementFeature,
 	billing: BillingFeature,
 	memberships: MembershipFeature,
@@ -41,6 +47,74 @@ export const core = defineCore({
 	logging: LoggingFeature,
 	messaging: MessagingFeature,
 });
+
+export function bindStorageFromUnitOfWork(uow: PaywallTransactionPort) {
+	core.bind({
+		uow: {
+			runInTransaction: async (op) => uow.runInTransaction(op),
+		},
+		plans: {
+			savePlan: ({ plan }) => uow.runInTransaction((tx) => tx.plans.savePlan(plan)),
+			findPlanById: ({ id }) =>
+				uow.runInTransaction((tx) => tx.plans.findPlanById(id)),
+			findPlanByName: ({ name }) =>
+				uow.runInTransaction((tx) => tx.plans.findPlanByName(name)),
+			listPlans: () => uow.runInTransaction((tx) => tx.plans.listPlans()),
+		},
+		billing: {
+			saveOrder: ({ order }) =>
+				uow.runInTransaction((tx) => tx.orders.saveOrder(order)),
+			updateOrder: ({ order }) =>
+				uow.runInTransaction((tx) => tx.orders.updateOrder(order)),
+			findOrderById: ({ id }) =>
+				uow.runInTransaction((tx) => tx.orders.findOrderById(id)),
+			findOrdersByUserId: ({ userId }) =>
+				uow.runInTransaction((tx) => tx.orders.findOrdersByUserId(userId)),
+		},
+		memberships: {
+			saveMembership: ({ membership }) =>
+				uow.runInTransaction((tx) => tx.memberships.saveMembership(membership)),
+			updateMembership: ({ membership }) =>
+				uow.runInTransaction((tx) => tx.memberships.updateMembership(membership)),
+			findMembershipById: ({ id }) =>
+				uow.runInTransaction((tx) => tx.memberships.findMembershipById(id)),
+			findMembershipByUserAndPlan: ({ userId, planId }) =>
+				uow.runInTransaction((tx) =>
+					tx.memberships.findMembershipByUserAndPlan(userId, planId),
+				),
+			findMembershipsByUserId: ({ userId }) =>
+				uow.runInTransaction((tx) =>
+					tx.memberships.findMembershipsByUserId(userId),
+				),
+			listAllMemberships: () =>
+				uow.runInTransaction((tx) => tx.memberships.listAllMemberships()),
+			findExpiredMemberships: ({ now }) =>
+				uow.runInTransaction((tx) => tx.memberships.findExpiredMemberships(now)),
+		},
+		messaging: {
+			getTemplate: ({ key }) =>
+				uow.runInTransaction((tx) => tx.templates.getTemplate(key)),
+			saveTemplate: ({ key, content }) =>
+				uow.runInTransaction((tx) =>
+					tx.templates.saveTemplate({ key, content, updatedAt: new Date() }),
+				),
+			deleteTemplate: ({ key }) =>
+				uow.runInTransaction((tx) => tx.templates.deleteTemplate(key)),
+		},
+	});
+}
+
+function createUnitOfWork(): PaywallTransactionPort {
+	if (config.databaseType === "postgres") {
+		if (!config.databaseUrl) {
+			throw new Error(
+				"DATABASE_URL is required when DATABASE_TYPE=postgres",
+			);
+		}
+		return new PostgresUnitOfWork(config.databaseUrl);
+	}
+	return new SqliteUnitOfWork(config.sqlitePath);
+}
 
 function createPaymentAdapter() {
 	switch (config.paymentProvider) {
@@ -106,11 +180,12 @@ function createPaymentAdapter() {
 	}
 }
 
+export const defaultUnitOfWork = createUnitOfWork();
+const systemClock = new SystemClock();
+
+bindStorageFromUnitOfWork(defaultUnitOfWork);
 core.bind({
-	plans: new SqlitePlanAdapter(config.sqlitePath),
-	billing: new SqliteOrderAdapter(config.sqlitePath),
-	memberships: new SqliteMembershipAdapter(config.sqlitePath),
-	messaging: new SqliteTemplateAdapter(config.sqlitePath),
+	clock: { now: async () => systemClock.now() },
 	payment: createPaymentAdapter(),
 	telegram: new RealTelegramAdapter(config.botToken || "demo_token"),
 	logging: ConsoleLoggerAdapter,
@@ -119,5 +194,7 @@ core.bind({
 core.validate();
 
 console.log(`[CORE] ${config.appName} initialized`);
-console.log(`   Database: sqlite (${config.sqlitePath})`);
+console.log(
+	`   Database: ${config.databaseType} (${config.databaseType === "postgres" ? "DATABASE_URL" : config.sqlitePath})`,
+);
 console.log(`   Payment Provider: ${config.paymentProvider}`);

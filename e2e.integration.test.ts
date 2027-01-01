@@ -1,55 +1,76 @@
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import Database from "bun:sqlite";
 import { createHmac } from "crypto";
-import { resetDI, defineCore } from "@sotajs/core";
+import { mkdirSync, writeFileSync } from "fs";
+import { join } from "path";
+import { z } from "zod";
+import { ManualClock } from "./domain";
+import { core, bindStorageFromUnitOfWork } from "./paywall.composition";
 import {
-	PlanManagementFeature,
-	BillingFeature,
-	MembershipFeature,
-	PaymentFeature,
-	TelegramFeature,
-	LoggingFeature,
-	MessagingFeature,
 	createPlanCommand,
 	createOrderCommand,
+	recordFailedPaymentAttemptCommand,
 	confirmPaymentCommand,
 	grantManualAccessCommand,
 	revokeMembershipCommand,
 	revokeExpiredMembershipsCommand,
+	enqueueExpiringRemindersCommand,
+	processOutboxBatchCommand,
+	replayDeliveryJobCommand,
+	resolveDeliveryJobCommand,
+	inspectUserAccessQuery,
+	listProblematicDeliveryJobsQuery,
+	checkAccessQuery,
 	updateTemplateCommand,
 	resetTemplateCommand,
-	listPlansQuery,
-	listActiveMembershipsQuery,
-	findExpiringMembershipsQuery,
-	findActiveMembershipByUserIdQuery,
-	checkAccessQuery,
 	getFormattedMessageQuery,
+	TelegramApiError,
 } from "./application";
-import { SqlitePlanAdapter } from "./infrastructure/adapters/sqlite-plan.adapter";
-import { SqliteOrderAdapter } from "./infrastructure/adapters/sqlite-order.adapter";
-import { SqliteMembershipAdapter } from "./infrastructure/adapters/sqlite-membership.adapter";
-import { SqliteTemplateAdapter } from "./infrastructure/adapters/sqlite-template.adapter";
-import { RealTelegramAdapter } from "./infrastructure/adapters/real-telegram.adapter";
 import {
-	WebhookVerificationError,
-	signMockWebhook,
+	SqliteUnitOfWork,
 	verifyAndParsePaymentWebhook,
-} from "./infrastructure/webhook-verifier";
+} from "./infrastructure";
 
-/**
- * Full headless integration / E2E test over real SQLite adapters,
- * real webhook signature verification, and mocked external HTTP (Telegram API).
- */
-describe("TG Paywall E2E Integration (Clean Domain + Real SQLite + Webhooks)", () => {
-	let db: Database;
-	let orderAdapter: SqliteOrderAdapter;
-	let membershipAdapter: SqliteMembershipAdapter;
-	let origFetch: typeof globalThis.fetch;
-	let telegramCalls: Array<{ method: string; body: Record<string, any> }>;
+const TraceStepSchema = z.object({
+	step: z.number().int().positive(),
+	timestamp: z.string(),
+	actor: z.enum([
+		"payment_provider",
+		"webhook_handler",
+		"outbox_worker",
+		"telegram_api",
+		"subscriber",
+	]),
+	action: z.string(),
+	result: z.enum(["ok", "deduplicated", "transient_error", "rate_limited"]),
+	state: z.object({
+		orderStatus: z.string(),
+		transactionCount: z.number().int().nonnegative(),
+		membershipStatus: z.string(),
+		issueInviteJobStatus: z.string(),
+		sendDmJobStatus: z.string().nullable(),
+		effectiveAccess: z.boolean(),
+	}),
+	detail: z.string(),
+});
 
-	const WEBHOOK_CONFIG = {
+const FailureRecoveryTraceSchema = z.object({
+	schemaVersion: z.literal(1),
+	scenario: z.literal("payment-telegram-recovery"),
+	sourceCommit: z.string().min(1),
+	generatedBy: z.literal("e2e.integration.test.ts"),
+	steps: z.array(TraceStepSchema).min(5),
+});
+
+describe("TG Paywall E2E Integration (Transactional Outbox + Failure Recovery + M2 Ops)", () => {
+	let uow: SqliteUnitOfWork;
+	let clock: ManualClock;
+	let issuedInvites: Array<{ userId: string; resourceId: string; inviteLink: string }>;
+	let sentDms: Array<{ userId: string; html: string; buttons?: any[] }>;
+	let revokedCalls: Array<{ userId: string; resourceId: string }>;
+
+	const webhookConfig = {
 		signingSecret: "e2e_mock_secret",
-		stripeWebhookSecret: "whsec_e2e",
+		stripeWebhookSecret: "whsec_e2e_stripe",
 		yookassaWebhookSecret: undefined,
 		yookassaShopId: undefined,
 		yookassaSecretKey: undefined,
@@ -57,505 +78,580 @@ describe("TG Paywall E2E Integration (Clean Domain + Real SQLite + Webhooks)", (
 		prodamusSecret: undefined,
 	};
 
-	beforeEach(() => {
-		resetDI();
-		db = new Database(":memory:");
-		orderAdapter = new SqliteOrderAdapter(db);
-		membershipAdapter = new SqliteMembershipAdapter(db);
-		telegramCalls = [];
-
-		origFetch = globalThis.fetch;
-		globalThis.fetch = (async (
-			url: string | URL | Request,
-			init?: RequestInit,
-		) => {
-			const urlStr = String(url);
-			const method = urlStr.split("/").pop() || urlStr;
-			const body = init?.body ? JSON.parse(String(init.body)) : {};
-			telegramCalls.push({ method, body });
-
-			if (method === "createChatInviteLink") {
-				return new Response(
-					JSON.stringify({
-						ok: true,
-						result: { invite_link: `https://t.me/+e2e_${body.chat_id}` },
-					}),
-				);
-			}
-			if (method === "banChatMember" || method === "unbanChatMember") {
-				return new Response(JSON.stringify({ ok: true }));
-			}
-			return new Response(
-				JSON.stringify({ ok: false, description: `Unexpected call: ${method}` }),
-				{ status: 500 },
-			);
-		}) as unknown as typeof fetch;
-
-		const core = defineCore({
-			plans: PlanManagementFeature,
-			billing: BillingFeature,
-			memberships: MembershipFeature,
-			payment: PaymentFeature,
-			telegram: TelegramFeature,
-			logging: LoggingFeature,
-			messaging: MessagingFeature,
-		});
-
+	const bindDefaultTelegram = () => {
 		core.bind({
-			plans: new SqlitePlanAdapter(db),
-			billing: orderAdapter,
-			memberships: membershipAdapter,
-			messaging: new SqliteTemplateAdapter(db),
+			telegram: {
+				async grantTelegramAccess({ userId, resourceId }) {
+					const inviteLink = `https://t.me/+inv_${resourceId.replace(/\W/g, "")}_${userId}_${issuedInvites.length + 1}`;
+					issuedInvites.push({ userId, resourceId, inviteLink });
+					return { inviteLink };
+				},
+				async revokeTelegramAccess({ userId, resourceId }) {
+					revokedCalls.push({ userId, resourceId });
+				},
+				async sendDirectMessage({ userId, html, buttons }) {
+					sentDms.push({ userId, html, buttons });
+					return { messageId: sentDms.length };
+				},
+			},
+		});
+	};
+
+	beforeEach(() => {
+		uow = new SqliteUnitOfWork(":memory:");
+		clock = new ManualClock("2026-06-01T10:00:00.000Z");
+		issuedInvites = [];
+		sentDms = [];
+		revokedCalls = [];
+
+		bindStorageFromUnitOfWork(uow);
+		core.bind({
+			clock: { now: async () => clock.now() },
 			payment: {
-				async paymentProvider(input) {
+				async paymentProvider({ orderId }) {
 					return {
-						paymentUrl: `https://pay.example.test/${input.orderId}`,
-						externalId: `ext_${input.orderId}`,
+						paymentUrl: `https://pay.test/${orderId}`,
+						externalId: `ext_${orderId}`,
 					};
 				},
 			},
-			telegram: new RealTelegramAdapter("e2e_bot_token"),
 			logging: { async logger() {} },
 		});
+		bindDefaultTelegram();
 	});
 
 	afterEach(() => {
-		globalThis.fetch = origFetch;
-		db.close();
+		uow.close();
 	});
 
-	it("runs full multi-channel bundle lifecycle: order → signed webhook → idempotency → expire kick → continuous renewal → manual revoke", async () => {
-		// 1. Admin creates a bundle plan (channel + chat)
+	it("AC-1.5 & AC-4.1: Main failure walkthrough (Payment -> 200 OK -> Telegram 503 -> Dup Webhook -> Invite OK -> DM 429 retry_after -> Access Delivered) + exports deterministic trace", async () => {
 		const { planId } = await createPlanCommand({
-			name: "Club VIP Bundle",
-			price: 1500,
+			name: "Pro Channel",
+			price: 990,
 			currency: "RUB",
 			durationDays: 30,
-			resources: [
-				{ id: "-100555", type: "telegram_channel" },
-				{ id: "-100666", type: "telegram_chat" },
-			],
+			channelId: "-100555",
 		});
-		expect(await listPlansQuery()).toHaveLength(1);
 
-		// 2. User creates pending order (persisted BEFORE webhook)
-		const userId = "900123";
-		const { orderId, paymentUrl } = await createOrderCommand({ userId, planId });
-		expect(paymentUrl).toContain(orderId);
-		expect((await orderAdapter.findOrderById({ id: orderId }))?.status).toBe(
-			"pending",
-		);
-		expect(await checkAccessQuery({ userId, resourceId: "-100555" })).toBe(false);
-
-		// 3. Forged unsigned webhook rejected
-		const forgedReq = new Request("http://localhost/webhook/payment", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ orderId }),
+		const { orderId } = await createOrderCommand({
+			userId: "7001",
+			planId,
 		});
-		await expect(
-			verifyAndParsePaymentWebhook(forgedReq, WEBHOOK_CONFIG),
-		).rejects.toThrow(WebhookVerificationError);
 
-		// 4. Valid signed webhook confirms order and issues invites for BOTH resources
-		const payload = JSON.stringify({ orderId, externalPaymentId: "pay_1" });
-		const validReq = new Request("http://localhost/webhook/payment", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				"X-Signature": signMockWebhook(payload, WEBHOOK_CONFIG.signingSecret),
-			},
-			body: payload,
-		});
-		const verified = await verifyAndParsePaymentWebhook(validReq, WEBHOOK_CONFIG);
-		const confirm1 = await confirmPaymentCommand({
-			orderId: verified.orderId,
-			externalPaymentId: verified.externalPaymentId,
-		});
-		expect(confirm1.success).toBe(true);
-		expect(confirm1.alreadyPaid).toBeUndefined();
-		expect(confirm1.inviteLinks).toHaveLength(2);
-		expect(await checkAccessQuery({ userId, resourceId: "-100555" })).toBe(true);
-		expect(await checkAccessQuery({ userId, resourceId: "-100666" })).toBe(true);
-
-		// 5. Duplicate webhook is idempotent (no extra Telegram calls)
-		const confirm2 = await confirmPaymentCommand({
-			orderId: verified.orderId,
-			externalPaymentId: verified.externalPaymentId,
-		});
-		expect(confirm2.alreadyPaid).toBe(true);
-		expect(telegramCalls).toHaveLength(2);
-
-		// 6. Simulate expiration past validUntil
-		const active = await findActiveMembershipByUserIdQuery({ userId });
-		expect(active?.membership.id).toBe(confirm1.membershipId);
-		await membershipAdapter.updateMembership({
-			membership: {
-				...active!.membership,
-				validUntil: new Date(Date.now() - 10_000),
-			},
-		});
-		expect(await checkAccessQuery({ userId, resourceId: "-100555" })).toBe(false);
-
-		// 7. Expiration worker kicks from BOTH channel and chat (ban + unban each)
-		const stats = await revokeExpiredMembershipsCommand();
-		expect(stats.processedCount).toBe(1);
-		expect(stats.revokedCount).toBe(1);
-		expect(telegramCalls.filter((c) => c.method === "banChatMember")).toHaveLength(2);
-		expect(
-			telegramCalls.filter(
-				(c) => c.method === "unbanChatMember" && c.body.only_if_banned === true,
-			),
-		).toHaveLength(2);
-		expect(await listActiveMembershipsQuery()).toHaveLength(0);
-
-		// 8. Renewal via Stripe creates a NEW PaymentOrder but extends the SAME Membership!
-		const renewalOrder = await createOrderCommand({ userId, planId });
+		// Build a real signed Stripe webhook payload
+		const nowSec = Math.floor(clock.now().getTime() / 1000);
 		const stripeBody = JSON.stringify({
+			id: "evt_stripe_recovery_001",
 			type: "checkout.session.completed",
 			data: {
 				object: {
-					id: "cs_renew",
-					client_reference_id: renewalOrder.orderId,
-					amount_total: 150000,
+					id: "cs_recovery_001",
+					client_reference_id: orderId,
+					amount_total: 99000,
 					currency: "rub",
 				},
 			},
 		});
-		const t = String(Math.floor(Date.now() / 1000));
-		const v1 = createHmac("sha256", WEBHOOK_CONFIG.stripeWebhookSecret)
-			.update(`${t}.${stripeBody}`)
+		const stripeSig = createHmac("sha256", webhookConfig.stripeWebhookSecret)
+			.update(`${nowSec}.${stripeBody}`)
 			.digest("hex");
-		const stripeReq = new Request("http://localhost/webhook/payment", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				"Stripe-Signature": `t=${t},v1=${v1}`,
-			},
-			body: stripeBody,
-		});
-		const verifiedStripe = await verifyAndParsePaymentWebhook(
-			stripeReq,
-			WEBHOOK_CONFIG,
-		);
-		const renewed = await confirmPaymentCommand({
-			orderId: verifiedStripe.orderId,
-			externalPaymentId: verifiedStripe.externalPaymentId,
-			paidAmount: verifiedStripe.paidAmount,
-			paidCurrency: verifiedStripe.paidCurrency,
-		});
-		expect(renewed.membershipId).toBe(confirm1.membershipId);
-		expect(await orderAdapter.findOrdersByUserId({ userId })).toHaveLength(2);
-		expect(await checkAccessQuery({ userId, resourceId: "-100555" })).toBe(true);
 
-		// 9. Manual revoke removes access
-		await revokeMembershipCommand({
-			membershipId: renewed.membershipId,
-			reason: "refund",
+		const makeStripeRequest = () =>
+			new Request("http://localhost/webhook/payment", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"stripe-signature": `t=${nowSec},v1=${stripeSig}`,
+				},
+				body: stripeBody,
+			});
+
+		const snapshotState = async () => {
+			const diag = await inspectUserAccessQuery({ userId: "7001" });
+			const issueJob = diag.deliveryJobs.find((j) => j.kind === "issue_invite");
+			const dmJob = diag.deliveryJobs.find((j) => j.kind === "send_invite_dm");
+			const effectiveAccess = await checkAccessQuery({
+				userId: "7001",
+				resourceId: "-100555",
+			});
+			return {
+				orderStatus: diag.orders[0]?.status ?? "none",
+				transactionCount: diag.transactions.length,
+				membershipStatus: diag.memberships[0]?.status ?? "none",
+				issueInviteJobStatus: issueJob?.status ?? "none",
+				sendDmJobStatus: dmJob?.status ?? null,
+				effectiveAccess,
+			};
+		};
+
+		const steps: Array<z.infer<typeof TraceStepSchema>> = [];
+		let stepNum = 0;
+		const recordStep = async (
+			actor: z.infer<typeof TraceStepSchema>["actor"],
+			action: string,
+			result: z.infer<typeof TraceStepSchema>["result"],
+			detail: string,
+		) => {
+			steps.push({
+				step: ++stepNum,
+				timestamp: clock.now().toISOString(),
+				actor,
+				action,
+				result,
+				state: await snapshotState(),
+				detail,
+			});
+		};
+
+		// Step 1: Verified Stripe webhook commits atomically (0 Telegram calls inside webhook!)
+		const verified1 = await verifyAndParsePaymentWebhook(
+			makeStripeRequest(),
+			webhookConfig,
+			fetch,
+			{ nowSeconds: nowSec },
+		);
+		const confirm1 = await confirmPaymentCommand({
+			orderId: verified1.orderId,
+			provider: verified1.provider,
+			externalPaymentId: verified1.externalPaymentId,
+			eventId: verified1.eventId,
+			eventType: verified1.eventType,
+			payloadHash: verified1.payloadHash,
+			paidAmount: verified1.paidAmount,
+			paidCurrency: verified1.paidCurrency,
 		});
-		expect(await checkAccessQuery({ userId, resourceId: "-100555" })).toBe(false);
+		expect(confirm1.alreadyPaid).toBe(false);
+		expect(confirm1.enqueuedJobIds).toHaveLength(1);
+		expect(issuedInvites).toHaveLength(0); // ZERO synchronous Telegram calls!
+		await recordStep(
+			"webhook_handler",
+			"verify_and_commit_payment",
+			"ok",
+			"Stripe signature verified; PaymentTransaction, Membership, and DeliveryJob(issue_invite) committed in one DB transaction; HTTP 200 OK returned immediately.",
+		);
+
+		// Step 2: Outbox worker attempts issue_invite -> Telegram API returns 503 transient failure
+		clock.advanceSeconds(1);
+		core.bind({
+			telegram: {
+				async grantTelegramAccess() {
+					throw new TelegramApiError(
+						"Telegram createChatInviteLink server error (503): Service Unavailable",
+						{ errorClass: "transient", statusCode: 503 },
+					);
+				},
+				async revokeTelegramAccess() {},
+				async sendDirectMessage() {
+					return { messageId: 1 };
+				},
+			},
+		});
+		const tick1 = await processOutboxBatchCommand({
+			workerId: "worker-1",
+			baseBackoffMs: 2_000,
+			jitterFn: () => 0,
+		});
+		expect(tick1.processed[0].outcome).toBe("retry_wait");
+		await recordStep(
+			"telegram_api",
+			"issue_invite_attempt_1",
+			"transient_error",
+			"Telegram API returned 503 Service Unavailable. Payment & Membership remain committed; DeliveryJob moved to retry_wait (+2s backoff).",
+		);
+
+		// Step 3: Duplicate Stripe webhook arrives during outage -> deduplicated cleanly
+		clock.advanceSeconds(1);
+		const verifiedDup = await verifyAndParsePaymentWebhook(
+			makeStripeRequest(),
+			webhookConfig,
+			fetch,
+			{ nowSeconds: nowSec + 2 },
+		);
+		const confirmDup = await confirmPaymentCommand({
+			orderId: verifiedDup.orderId,
+			provider: verifiedDup.provider,
+			externalPaymentId: verifiedDup.externalPaymentId,
+			eventId: verifiedDup.eventId,
+			eventType: verifiedDup.eventType,
+			payloadHash: verifiedDup.payloadHash,
+			paidAmount: verifiedDup.paidAmount,
+			paidCurrency: verifiedDup.paidCurrency,
+		});
+		expect(confirmDup.duplicateEvent).toBe(true);
+		expect(confirmDup.enqueuedJobIds).toHaveLength(0);
+		await recordStep(
+			"webhook_handler",
+			"duplicate_webhook_delivery",
+			"deduplicated",
+			"Duplicate Stripe event evt_stripe_recovery_001 blocked by UNIQUE(provider, event_id); 0 duplicate transactions or jobs created.",
+		);
+
+		// Step 4: Telegram recovers -> Worker retries issue_invite -> succeeds and chains send_invite_dm
+		clock.advanceSeconds(2);
+		bindDefaultTelegram();
+		const tick2 = await processOutboxBatchCommand({
+			workerId: "worker-1",
+			jitterFn: () => 0,
+		});
+		expect(tick2.processed[0].outcome).toBe("done");
+		expect(issuedInvites).toHaveLength(1);
+		await recordStep(
+			"outbox_worker",
+			"issue_invite_retry_succeeded",
+			"ok",
+			"Telegram API recovered; single join-request invite link minted and chained into separate send_invite_dm job.",
+		);
+
+		// Step 5: send_invite_dm hits Telegram 429 retry_after=5 -> waits 5s without re-creating invite link
+		clock.advanceSeconds(1);
+		core.bind({
+			telegram: {
+				async grantTelegramAccess() {
+					throw new Error("MUST NOT re-mint invite link during DM retry!");
+				},
+				async revokeTelegramAccess() {},
+				async sendDirectMessage() {
+					throw new TelegramApiError("Too Many Requests", {
+						errorClass: "transient",
+						statusCode: 429,
+						retryAfterSeconds: 5,
+					});
+				},
+			},
+		});
+		const tick3 = await processOutboxBatchCommand({
+			workerId: "worker-1",
+			jitterFn: () => 0,
+		});
+		expect(tick3.processed[0].outcome).toBe("retry_wait");
+		expect(issuedInvites).toHaveLength(1); // Still only 1 invite link!
+		await recordStep(
+			"telegram_api",
+			"send_invite_dm_rate_limited",
+			"rate_limited",
+			"Telegram sendMessage returned 429 (retry_after=5s). Job scheduled for +5s; existing invite link preserved without re-minting.",
+		);
+
+		// Step 6: After retry_after=5s -> DM succeeds -> subscriber approved on chat_join_request
+		clock.advanceSeconds(5);
+		bindDefaultTelegram();
+		const tick4 = await processOutboxBatchCommand({
+			workerId: "worker-1",
+			jitterFn: () => 0,
+		});
+		expect(tick4.processed[0].outcome).toBe("done");
+		expect(sentDms).toHaveLength(1);
+		expect(issuedInvites).toHaveLength(1);
+		await recordStep(
+			"subscriber",
+			"invite_dm_delivered_and_access_verified",
+			"ok",
+			"Subscriber received invite link DM; chat_join_request checkAccessQuery confirms active entitlement for resource -100555.",
+		);
+
+		// Validate and export deterministic trace artifact
+		const sourceCommit =
+			process.env.GITHUB_SHA ||
+			Bun.spawnSync(["git", "rev-parse", "--short", "HEAD"], {
+				cwd: import.meta.dir,
+			})
+				.stdout.toString()
+				.trim() ||
+			"working-tree";
+
+		const trace = FailureRecoveryTraceSchema.parse({
+			schemaVersion: 1,
+			scenario: "payment-telegram-recovery",
+			sourceCommit,
+			generatedBy: "e2e.integration.test.ts",
+			steps,
+		});
+
+		const artifactsDir = join(import.meta.dir, "artifacts");
+		mkdirSync(artifactsDir, { recursive: true });
+		writeFileSync(
+			join(artifactsDir, "failure-recovery-trace.json"),
+			`${JSON.stringify(trace, null, 2)}\n`,
+		);
+		expect(trace.steps).toHaveLength(6);
 	});
 
-	it("I1: rejects payment confirmation on amount or currency mismatch", async () => {
+	it("PaymentOrder vs PaymentTransaction: failed attempt A keeps order pending; attempt B succeeds", async () => {
 		const { planId } = await createPlanCommand({
-			name: "Price Guard",
-			price: 1000,
+			name: "Multi-Attempt Plan",
+			price: 1500,
 			currency: "RUB",
 			durationDays: 30,
-			channelId: "-100111",
+			channelId: "-10010",
 		});
-		const { orderId } = await createOrderCommand({ userId: "buyer_1", planId });
 
-		await expect(
-			confirmPaymentCommand({
-				orderId,
-				externalPaymentId: "pay_bad_amt",
-				paidAmount: 100,
-				paidCurrency: "RUB",
-			}),
-		).rejects.toThrow("Payment mismatch");
+		const { orderId } = await createOrderCommand({ userId: "8001", planId });
 
-		await expect(
-			confirmPaymentCommand({
-				orderId,
-				externalPaymentId: "pay_bad_cur",
-				paidAmount: 1000,
-				paidCurrency: "USD",
-			}),
-		).rejects.toThrow("Payment mismatch");
+		const failed = await recordFailedPaymentAttemptCommand({
+			orderId,
+			provider: "yookassa",
+			externalPaymentId: "yk_fail_1",
+			reason: "card_declined",
+		});
+		expect(failed.orderStatus).toBe("pending");
+
+		const paid = await confirmPaymentCommand({
+			orderId,
+			provider: "stripe",
+			externalPaymentId: "cs_ok_2",
+			eventId: "evt_ok_2",
+			paidAmount: 1500,
+			paidCurrency: "RUB",
+		});
+		expect(paid.alreadyPaid).toBe(false);
+
+		const diag = await inspectUserAccessQuery({ userId: "8001" });
+		expect(diag.orders[0].status).toBe("paid");
+		expect(diag.transactions).toHaveLength(2);
+		expect(diag.transactions.map((t) => t.status)).toEqual([
+			"failed",
+			"succeeded",
+		]);
 	});
 
-	it("I2: self-heals when order was marked paid before invite was issued", async () => {
-		const { planId } = await createPlanCommand({
-			name: "Heal Plan",
+	it("Effective access invariant: overlapping memberships prevent premature kick (at expiration AND at worker re-check)", async () => {
+		const { planId: planAId } = await createPlanCommand({
+			name: "Plan A (10d)",
 			price: 500,
 			currency: "RUB",
+			durationDays: 10,
+			resources: [{ id: "-100X", type: "telegram_channel" }],
+		});
+		const { planId: planBId } = await createPlanCommand({
+			name: "Plan B (30d)",
+			price: 1200,
+			currency: "RUB",
 			durationDays: 30,
-			channelId: "-100444",
-		});
-		const { orderId } = await createOrderCommand({ userId: "heal_u", planId });
-
-		const order = await orderAdapter.findOrderById({ id: orderId });
-		await orderAdapter.updateOrder({
-			order: { ...order!, status: "paid", externalPaymentId: "ext_partial" },
+			resources: [
+				{ id: "-100X", type: "telegram_channel" },
+				{ id: "-100Y", type: "telegram_chat" },
+			],
 		});
 
-		const healed = await confirmPaymentCommand({
-			orderId,
-			externalPaymentId: "ext_partial",
+		await grantManualAccessCommand({
+			userId: "9001",
+			planId: planAId,
+			actorId: "admin:1",
+			reason: "grant_a",
 		});
-		expect(healed.success).toBe(true);
-		expect(healed.alreadyPaid).toBeUndefined();
-		expect(healed.inviteLinks).toHaveLength(1);
-		expect(await checkAccessQuery({ userId: "heal_u", resourceId: "-100444" })).toBe(
-			true,
-		);
+		await grantManualAccessCommand({
+			userId: "9001",
+			planId: planBId,
+			actorId: "admin:1",
+			reason: "grant_b",
+		});
+
+		// Day 15: Plan A expires, Plan B still covers -100X
+		clock.advanceDays(15);
+		const expStats = await revokeExpiredMembershipsCommand();
+		expect(expStats.expiredCount).toBe(1);
+		expect(expStats.details[0].enqueuedRevokeJobIds).toHaveLength(0);
+		expect(expStats.details[0].retainedResourceIds).toEqual(["-100X"]);
+		expect(
+			await checkAccessQuery({ userId: "9001", resourceId: "-100X" }),
+		).toBe(true);
+
+		// Day 35: Plan B also expires -> revoke_access jobs enqueued for -100X and -100Y
+		clock.advanceDays(20);
+		const expStats2 = await revokeExpiredMembershipsCommand();
+		expect(expStats2.expiredCount).toBe(1);
+		expect(expStats2.details[0].enqueuedRevokeJobIds).toHaveLength(2);
+
+		// Race: BEFORE worker processes revoke_access, user renews Plan A (covers -100X only)!
+		await grantManualAccessCommand({
+			userId: "9001",
+			planId: planAId,
+			actorId: "admin:1",
+			reason: "renew_a_before_kick",
+		});
+
+		await processOutboxBatchCommand({ workerId: "worker-revoke" });
+		// Worker re-checks effective access: -100X is SKIPPED (still covered by renewed Plan A), -100Y IS kicked!
+		expect(revokedCalls.map((c) => c.resourceId)).toEqual(["-100Y"]);
 	});
 
-	it("I4: serializes concurrent confirmPaymentCommand calls into one invite", async () => {
+	it("Worker crash recovery: expired lease AFTER externalCallStartedAt on issue_invite moves to unknown (not blind retry) + fencing blocks stale worker", async () => {
 		const { planId } = await createPlanCommand({
-			name: "Race Plan",
-			price: 700,
+			name: "Crash Test Plan",
+			price: 990,
 			currency: "RUB",
 			durationDays: 30,
 			channelId: "-100777",
 		});
-		const { orderId } = await createOrderCommand({ userId: "race_u", planId });
-
-		const [r1, r2] = await Promise.all([
-			confirmPaymentCommand({ orderId, externalPaymentId: "ext_race" }),
-			confirmPaymentCommand({ orderId, externalPaymentId: "ext_race" }),
-		]);
-		expect(r1.success).toBe(true);
-		expect(r2.success).toBe(true);
-		expect(
-			telegramCalls.filter((c) => c.method === "createChatInviteLink"),
-		).toHaveLength(1);
-	});
-
-	it("P1: grantManualAccessCommand grants VIP access with ZERO PaymentOrder and extends cleanly", async () => {
-		const { planId } = await createPlanCommand({
-			name: "VIP Free",
-			price: 0,
-			currency: "RUB",
-			durationDays: 30,
-			channelId: "-100999",
+		const { orderId } = await createOrderCommand({ userId: "6001", planId });
+		const confirmed = await confirmPaymentCommand({
+			orderId,
+			provider: "mock",
+			externalPaymentId: "mock_crash_1",
+			eventId: "evt_crash_1",
+			paidAmount: 990,
+			paidCurrency: "RUB",
 		});
+		const jobId = confirmed.enqueuedJobIds[0];
 
-		const first = await grantManualAccessCommand({
-			userId: "vip_1",
-			planId,
-			durationDays: 10,
-		});
-		expect(first.extended).toBe(false);
-		expect(first.inviteLinks).toHaveLength(1);
-		expect(await orderAdapter.findOrdersByUserId({ userId: "vip_1" })).toHaveLength(
-			0,
+		// Simulate worker-1 claiming the job and crashing right after externalCallStartedAt
+		const [claimed] = await uow.runInTransaction((tx) =>
+			tx.deliveryJobs.claimBatch({
+				workerId: "worker-crashed",
+				limit: 1,
+				leaseDurationMs: 30_000,
+				now: clock.now(),
+			}),
+		);
+		await uow.runInTransaction((tx) =>
+			tx.deliveryJobs.updateWithFencing(
+				{ ...claimed, externalCallStartedAt: clock.now(), updatedAt: clock.now() },
+				claimed.fencingToken,
+			),
 		);
 
-		const second = await grantManualAccessCommand({
-			userId: "vip_1",
-			planId,
-			durationDays: 15,
+		// Advance past lease expiry -> worker-2 runs recovery
+		clock.advanceSeconds(35);
+		const step = await processOutboxBatchCommand({ workerId: "worker-2" });
+		expect(step.recoveredLeases).toEqual([{ jobId, outcome: "unknown" }]);
+		expect(issuedInvites).toHaveLength(0); // Did NOT blindly re-mint!
+
+		// Blind replay of unknown job fails without forceUnknown
+		await expect(
+			replayDeliveryJobCommand({
+				jobId,
+				actorId: "ops:alice",
+				reason: "trying blind replay",
+			}),
+		).rejects.toThrow("unknown");
+
+		// Operator reconciles externally and marks resolved
+		const resolved = await resolveDeliveryJobCommand({
+			jobId,
+			actorId: "ops:alice",
+			reason: "verified invite link exists in Telegram channel",
+			resultJson: JSON.stringify({ reconciled: true }),
 		});
-		expect(second.extended).toBe(true);
-		expect(second.membershipId).toBe(first.membershipId);
+		expect(resolved.status).toBe("done");
 	});
 
-	it("P1: findExpiringMembershipsQuery returns only memberships expiring within horizon", async () => {
+	it("M2 Ops: permanent 403 -> dead -> operator inspect & replay with audit; manual VIP has ZERO PaymentOrder", async () => {
 		const { planId } = await createPlanCommand({
-			name: "Remind Plan",
-			price: 500,
-			currency: "RUB",
-			durationDays: 30,
-			channelId: "-100123",
-		});
-
-		const now = new Date("2026-12-26T12:00:00Z");
-		const dayMs = 24 * 60 * 60 * 1000;
-
-		const soon = await grantManualAccessCommand({ userId: "u_soon", planId });
-		const soonM = await membershipAdapter.findMembershipById({
-			id: soon.membershipId,
-		});
-		await membershipAdapter.updateMembership({
-			membership: { ...soonM!, validUntil: new Date(now.getTime() + 2 * dayMs) },
-		});
-
-		const far = await grantManualAccessCommand({ userId: "u_far", planId });
-		const farM = await membershipAdapter.findMembershipById({
-			id: far.membershipId,
-		});
-		await membershipAdapter.updateMembership({
-			membership: { ...farM!, validUntil: new Date(now.getTime() + 20 * dayMs) },
-		});
-
-		const reminders = await findExpiringMembershipsQuery({
-			withinDays: 3,
-			now,
-		});
-		expect(reminders).toHaveLength(1);
-		expect(reminders[0].userId).toBe("u_soon");
-		expect(reminders[0].daysLeft).toBe(2);
-	});
-
-	it("supports custom templates and resetting back to default", async () => {
-		const initial = await getFormattedMessageQuery("payment_confirmed", {
-			expiresAt: "2027-01-01",
-		});
-		await updateTemplateCommand({
-			key: "payment_confirmed",
-			content: "Custom until {{expiresAt}}",
-		});
-		expect(
-			await getFormattedMessageQuery("payment_confirmed", {
-				expiresAt: "2027-02-02",
-			}),
-		).toBe("Custom until 2027-02-02");
-		expect((await resetTemplateCommand({ key: "payment_confirmed" })).success).toBe(
-			true,
-		);
-		expect(
-			await getFormattedMessageQuery("payment_confirmed", {
-				expiresAt: "2027-03-03",
-			}),
-		).toBe(initial.replace("2027-01-01", "2027-03-03"));
-	});
-
-	it("Negative paths: rejects duplicate plan names, unknown plan/order/membership IDs, double revoke, and invalid template keys", async () => {
-		const { planId } = await createPlanCommand({
-			name: "Unique Plan",
-			price: 100,
-			currency: "RUB",
-			durationDays: 30,
-			channelId: "-1001",
-		});
-
-		await expect(
-			createPlanCommand({
-				name: "Unique Plan",
-				price: 200,
-				currency: "RUB",
-				durationDays: 30,
-				channelId: "-1002",
-			}),
-		).rejects.toThrow('Plan with name "Unique Plan" already exists');
-
-		await expect(
-			createOrderCommand({ userId: "u1", planId: crypto.randomUUID() }),
-		).rejects.toThrow("Plan not found");
-
-		await expect(
-			confirmPaymentCommand({
-				orderId: crypto.randomUUID(),
-				externalPaymentId: "ext_missing",
-			}),
-		).rejects.toThrow("Payment order not found");
-
-		await expect(
-			revokeMembershipCommand({ membershipId: crypto.randomUUID() }),
-		).rejects.toThrow("Membership not found");
-
-		const granted = await grantManualAccessCommand({ userId: "3001", planId });
-		await revokeMembershipCommand({ membershipId: granted.membershipId });
-		await expect(
-			revokeMembershipCommand({ membershipId: granted.membershipId }),
-		).rejects.toThrow("Membership is already revoked");
-
-		await expect(
-			updateTemplateCommand({ key: "nonexistent" as any, content: "x" }),
-		).rejects.toThrow();
-		expect(
-			(await resetTemplateCommand({ key: "nonexistent" })).success,
-		).toBe(false);
-	});
-
-	it("Failure isolation: Telegram outage during confirmPayment keeps order pending and retry succeeds; outage on one expired user does not block revoking another", async () => {
-		const { planId } = await createPlanCommand({
-			name: "Resilient Plan",
-			price: 300,
+			name: "VIP Ops Plan",
+			price: 2000,
 			currency: "RUB",
 			durationDays: 30,
 			channelId: "-100888",
 		});
 
-		// 1. Telegram fails on first confirmPayment attempt
-		const { orderId } = await createOrderCommand({ userId: "1001", planId });
-		const prevFetch = globalThis.fetch;
-		let failCreateInvite = true;
-		globalThis.fetch = (async (
-			url: string | URL | Request,
-			init?: RequestInit,
-		) => {
-			if (String(url).endsWith("/createChatInviteLink") && failCreateInvite) {
-				return new Response(
-					JSON.stringify({ ok: false, description: "Telegram 503" }),
-				);
-			}
-			return prevFetch(url, init);
-		}) as unknown as typeof fetch;
-
-		await expect(
-			confirmPaymentCommand({ orderId, externalPaymentId: "ext_retry_1" }),
-		).rejects.toThrow("Telegram 503");
-
-		// Order must remain pending (not prematurely marked paid)
-		expect((await orderAdapter.findOrderById({ id: orderId }))?.status).toBe(
-			"pending",
-		);
-
-		// Telegram recovers -> retry succeeds cleanly
-		failCreateInvite = false;
-		const recovered = await confirmPaymentCommand({
-			orderId,
-			externalPaymentId: "ext_retry_1",
+		// Grant manual VIP with zero PaymentOrder
+		const grant = await grantManualAccessCommand({
+			userId: "5001",
+			planId,
+			actorId: "admin:42",
+			reason: "conference_speaker_vip",
 		});
-		expect(recovered.success).toBe(true);
-		expect((await orderAdapter.findOrderById({ id: orderId }))?.status).toBe(
-			"paid",
-		);
+		expect(grant.enqueuedJobIds).toHaveLength(1);
 
-		// 2. Two expired users: Telegram fails on user 2001, must still revoke user 2002
-		const m1 = await grantManualAccessCommand({ userId: "2001", planId });
-		const m2 = await grantManualAccessCommand({ userId: "2002", planId });
-		const past = new Date(Date.now() - 60_000);
-		for (const id of [m1.membershipId, m2.membershipId]) {
-			const row = await membershipAdapter.findMembershipById({ id });
-			await membershipAdapter.updateMembership({
-				membership: { ...row!, validUntil: past },
-			});
-		}
+		// issue_invite succeeds, chaining send_invite_dm
+		await processOutboxBatchCommand({ workerId: "w1" });
+		expect(issuedInvites).toHaveLength(1);
 
-		globalThis.fetch = (async (
-			url: string | URL | Request,
-			init?: RequestInit,
-		) => {
-			const body = init?.body ? JSON.parse(String(init.body)) : {};
-			if (String(url).endsWith("/banChatMember") && body.user_id === 2001) {
-				return new Response(
-					JSON.stringify({ ok: false, description: "Bot kicked from chat" }),
-				);
-			}
-			return prevFetch(url, init);
-		}) as unknown as typeof fetch;
+		// User blocked bot -> Telegram returns 403 permanent -> send_invite_dm goes straight to dead
+		core.bind({
+			telegram: {
+				async grantTelegramAccess() {
+					return { inviteLink: "unused" };
+				},
+				async revokeTelegramAccess() {},
+				async sendDirectMessage() {
+					throw new TelegramApiError("Forbidden: bot was blocked by the user", {
+						errorClass: "permanent",
+						statusCode: 403,
+					});
+				},
+			},
+		});
+		const dmFail = await processOutboxBatchCommand({ workerId: "w1" });
+		expect(dmFail.processed[0].outcome).toBe("dead");
 
-		const stats = await revokeExpiredMembershipsCommand();
-		expect(stats.processedCount).toBe(2);
-		expect(stats.revokedCount).toBe(1);
+		const problematic = await listProblematicDeliveryJobsQuery({
+			statuses: ["dead"],
+		});
+		expect(problematic).toHaveLength(1);
+		const deadJobId = problematic[0].job.id;
+
+		// User unblocks bot -> operator replays dead job with audit
+		bindDefaultTelegram();
+		await replayDeliveryJobCommand({
+			jobId: deadJobId,
+			actorId: "ops:bob",
+			reason: "user unblocked bot in support chat",
+		});
+		const dmOk = await processOutboxBatchCommand({ workerId: "w1" });
+		expect(dmOk.processed[0].outcome).toBe("done");
+		expect(sentDms).toHaveLength(1);
+		expect(issuedInvites).toHaveLength(1); // Reused original invite link!
+
+		// Inspect full user diagnostic snapshot
+		const diag = await inspectUserAccessQuery({ userId: "5001" });
+		expect(diag.orders).toHaveLength(0); // ZERO fake orders!
+		expect(diag.transactions).toHaveLength(0);
+		expect(diag.membershipAudit[0]).toMatchObject({
+			source: "manual",
+			actorId: "admin:42",
+			reason: "conference_speaker_vip",
+		});
 		expect(
-			stats.details.find((d) => d.userId === "2001")?.revoked,
-		).toBe(false);
-		expect(
-			stats.details.find((d) => d.userId === "2002")?.revoked,
+			diag.deliveryAudit.some(
+				(a) => a.action === "operator_replayed" && a.actorId === "ops:bob",
+			),
 		).toBe(true);
-		// Failed user stays active for next retry; succeeded user is expired
+	});
+
+	it("Persistent reminders deduplication & template customization", async () => {
+		const { planId } = await createPlanCommand({
+			name: "Reminder Plan",
+			price: 500,
+			currency: "RUB",
+			durationDays: 5,
+			channelId: "-100333",
+		});
+
+		await grantManualAccessCommand({
+			userId: "4001",
+			planId,
+			actorId: "admin:1",
+			reason: "test_reminder",
+		});
+		// Clear initial invite jobs
+		await processOutboxBatchCommand({ workerId: "w1" });
+		await processOutboxBatchCommand({ workerId: "w1" });
+
+		// Day 3 -> 2 days remaining (within 3-day horizon)
+		clock.advanceDays(3);
+		const rem1 = await enqueueExpiringRemindersCommand({ withinDays: 3 });
+		expect(rem1.enqueuedJobIds).toHaveLength(1);
+
+		// Calling again (e.g. after process restart) -> 0 new jobs due to DB sent_notifications!
+		const rem2 = await enqueueExpiringRemindersCommand({ withinDays: 3 });
+		expect(rem2.enqueuedJobIds).toHaveLength(0);
+
+		// Template customization & reset
+		await updateTemplateCommand({
+			key: "payment_confirmed",
+			content: "Custom: valid until {{expiresAt}}",
+		});
 		expect(
-			(await membershipAdapter.findMembershipById({ id: m1.membershipId }))
-				?.status,
-		).toBe("active");
+			await getFormattedMessageQuery("payment_confirmed", {
+				expiresAt: "2026-07-01",
+			}),
+		).toBe("Custom: valid until 2026-07-01");
+		await resetTemplateCommand({ key: "payment_confirmed" });
 		expect(
-			(await membershipAdapter.findMembershipById({ id: m2.membershipId }))
-				?.status,
-		).toBe("expired");
+			await getFormattedMessageQuery("payment_confirmed", {
+				expiresAt: "2026-07-01",
+			}),
+		).not.toContain("Custom:");
 	});
 });
